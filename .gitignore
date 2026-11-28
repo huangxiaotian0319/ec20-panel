@@ -1,0 +1,11 @@
+# local configuration and anything copied from a live router
+.env
+site/
+# development data, builds, dependencies
+backend/.devdata/
+__pycache__/
+web/node_modules/
+web/dist/
+web/screenshots/
+web/screenshots-prod/
+.DS_Store

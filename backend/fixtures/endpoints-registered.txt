@@ -1,0 +1,34 @@
+
+ Endpoint:  <Endpoint/CID.....................................>  <State.....>  <Channels.>
+    I/OAuth:  <AuthId/UserName...........................................................>
+        Aor:  <Aor............................................>  <MaxContact>
+      Contact:  <Aor/ContactUri..........................> <Hash....> <Status> <RTT(ms)..>
+  Transport:  <TransportId........>  <Type>  <cos>  <tos>  <BindAddress..................>
+   Identify:  <Identify/Endpoint.........................................................>
+        Match:  <criteria.........................>
+    Channel:  <ChannelId......................................>  <State.....>  <Time.....>
+        Exten: <DialedExten...........>  CLCID: <ConnectedLineCID.......>
+==========================================================================================
+
+ Endpoint:  1001/1001                                            Not in use    0 of inf
+     InAuth:  auth1001/1001
+        Aor:  1001                                               2
+      Contact:  1001/sip:1001@192.168.1.25:5060;ob              f7f8a3e2c1 NonQual         nan
+
+ Endpoint:  1002/1002                                            In use        1 of inf
+     InAuth:  auth1002/1002
+        Aor:  1002                                               2
+      Contact:  1002/sip:1002@[240e:3b7:1234::25]:38123          a1b2c3d4e5 Avail        23.456
+    Channel:  PJSIP/1002-00000012/Dial                           Up            00:00:35
+        Exten: 10086                       CLCID: "" <>
+
+ Endpoint:  1003/1003                                            Unavailable   0 of inf
+     InAuth:  auth1003/1003
+        Aor:  1003                                               2
+
+ Endpoint:  1465/1465                                            Unavailable   0 of inf
+     InAuth:  auth1465/1465
+        Aor:  1465                                               2
+
+
+Objects found: 4

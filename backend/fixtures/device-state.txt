@@ -1,0 +1,37 @@
+-------------- Status -------------
+  Device                  : quectel0
+  State                   : Free
+  Audio                   : /dev/ttyUSB1
+  Data                    : /dev/ttyUSB2
+  Voice                   : Yes
+  SMS                     : Yes
+  Manufacturer            : Quectel
+  Model                   : EC20F
+  Firmware                : EC20CEFAGR08A03M4G
+  IMEI                    : 860000000000001
+  IMSI                    : 460000000000001
+  GSM Registration Status : Registered, home network
+  RSSI                    : 25, -63 dBm
+  Mode                    : No Service
+  Submode                 : No service
+  Provider Name           : CHINA MOBILE
+  Location area code      : 4E21
+  Cell ID                 : 2B3C40D
+  Subscriber Number       : Unknown
+  SMS Service Center      : +8613800000000
+  Use UCS-2 encoding      : Yes
+  Tasks in queue          : 0
+  Commands in queue       : 0
+  Call Waiting            : Disabled
+  Current device state    : start
+  Desired device state    : start
+  When change state       : now
+  Calls/Channels          : 0
+    Active                : 0
+    Held                  : 0
+    Dialing               : 0
+    Alerting              : 0
+    Incoming              : 0
+    Waiting               : 0
+    Releasing             : 0
+    Initializing          : 0

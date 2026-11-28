@@ -1,0 +1,2 @@
+ID           Group State      RSSI Mode Submode Provider Name  Model      Firmware          IMEI             IMSI             Number        
+quectel0     0     Free       25   0    0       CHINA MOBILE   EC20F      EC20CEFAGR08A03M4 860000000000001  460000000000001  Unknown       

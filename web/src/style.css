@@ -1,0 +1,173 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+.el-button:not(.is-plain):not(.is-text):not(.is-link) {
+  background-color: var(--el-button-bg-color, var(--el-color-white));
+}
+.el-button--primary:not(.is-plain):not(.is-text):not(.is-link) { background-color: var(--el-color-primary); }
+.el-button--success:not(.is-plain):not(.is-text):not(.is-link) { background-color: var(--el-color-success); }
+.el-button--warning:not(.is-plain):not(.is-text):not(.is-link) { background-color: var(--el-color-warning); }
+.el-button--danger:not(.is-plain):not(.is-text):not(.is-link) { background-color: var(--el-color-danger); }
+.el-button--info:not(.is-plain):not(.is-text):not(.is-link) { background-color: var(--el-color-info); }
+
+html, body { margin: 0; padding: 0; height: 100%; width: 100%; }
+:root { color-scheme: light dark; }
+
+:root {
+  --ui-surface: rgba(255, 255, 255, 0.9);
+  --ui-surface-strong: #ffffff;
+  --ui-surface-muted: rgba(250, 250, 251, 0.9);
+  --ui-border: rgba(17, 24, 39, 0.08);
+  --ui-border-muted: rgba(17, 24, 39, 0.05);
+  --ui-backdrop: blur(18px);
+  --ui-radius-sm: 6px;
+  --ui-radius-md: 8px;
+  --ui-radius-lg: 10px;
+  --ui-radius-xl: 12px;
+  --ui-shadow-sm: 0 1px 2px rgba(17, 24, 39, 0.04);
+  --ui-shadow-md: 0 1px 3px rgba(17, 24, 39, 0.06), 0 1px 2px rgba(17, 24, 39, 0.04);
+  --ui-shadow-lg: 0 8px 24px rgba(17, 24, 39, 0.08);
+  --ui-btn-shadow: 0 1px 2px rgba(17, 24, 39, 0.05);
+  --ui-btn-shadow-hover: 0 2px 6px rgba(17, 24, 39, 0.08);
+  --ui-btn-primary-shadow: 0 1px 2px rgba(91, 91, 214, 0.20);
+  --ui-btn-primary-shadow-hover: 0 2px 6px rgba(91, 91, 214, 0.26);
+  --el-color-primary: #5b5bd6;
+  --el-color-primary-light-3: #7f80e0;
+  --el-color-primary-light-5: #a3a4ea;
+  --el-color-primary-light-7: #cdcdf3;
+  --el-color-primary-light-8: #e0e0f8;
+  --el-color-primary-light-9: #f1f1fc;
+  --el-color-primary-dark-2: #4a4ac2;
+}
+
+html.dark {
+  --ui-surface: rgba(255, 255, 255, 0.055);
+  --ui-surface-strong: rgba(255, 255, 255, 0.09);
+  --ui-surface-muted: rgba(255, 255, 255, 0.022);
+  --ui-border: rgba(255, 255, 255, 0.10);
+  --ui-border-muted: rgba(255, 255, 255, 0.055);
+  --el-color-primary: #6d6ee0;
+  --el-color-primary-light-3: #565bc9;
+  --el-color-primary-light-5: #45469e;
+  --el-color-primary-light-7: #363766;
+  --el-color-primary-light-8: #2b2c4d;
+  --el-color-primary-light-9: #212138;
+  --el-color-primary-dark-2: #8b8cec;
+}
+
+.el-button:not(.is-text):not(.is-link) { box-shadow: var(--ui-btn-shadow); transition: box-shadow 180ms ease, transform 180ms ease; }
+.el-button:not(.is-text):not(.is-link):hover { box-shadow: var(--ui-btn-shadow-hover); }
+.el-button:not(.is-text):not(.is-link):active { transform: translateY(0.5px); }
+.el-button--primary:not(.is-plain):not(.is-text):not(.is-link) { box-shadow: var(--ui-btn-primary-shadow); }
+.el-button { border-radius: 8px; }
+
+.ui-surface { background: var(--ui-surface); border: 1px solid var(--ui-border); backdrop-filter: var(--ui-backdrop); }
+.ui-surface-strong { background: var(--ui-surface-strong); border: 1px solid var(--ui-border); backdrop-filter: var(--ui-backdrop); }
+.ui-surface-muted { background: var(--ui-surface-muted); border: 1px solid var(--ui-border-muted); backdrop-filter: var(--ui-backdrop); }
+.ui-card { background: var(--ui-surface); border: 1px solid var(--ui-border); backdrop-filter: var(--ui-backdrop); border-radius: var(--ui-radius-xl); box-shadow: var(--ui-shadow-md); }
+.ui-panel { background: var(--ui-surface); border: 1px solid var(--ui-border); backdrop-filter: var(--ui-backdrop); border-radius: var(--ui-radius-lg); box-shadow: var(--ui-shadow-sm); }
+.ui-panel-muted { background: var(--ui-surface-muted); border: 1px solid var(--ui-border-muted); backdrop-filter: var(--ui-backdrop); border-radius: var(--ui-radius-lg); box-shadow: var(--ui-shadow-sm); }
+
+.animate-pulse-slow { animation: pulse 8s cubic-bezier(0.4, 0, 0.6, 1) infinite; }
+@keyframes pulse { 0%,100% { opacity: 0.3; transform: scale(1); } 50% { opacity: 0.6; transform: scale(1.1); } }
+
+.el-menu { --el-menu-bg-color: transparent; --el-menu-hover-bg-color: rgba(91, 91, 214, 0.06); --el-menu-active-color: #5b5bd6; --el-menu-text-color: #334155; }
+.dark .el-menu { --el-menu-hover-bg-color: rgba(91, 91, 214, 0.14); --el-menu-active-color: #a5a6f6; --el-menu-text-color: rgba(255, 255, 255, 0.72); }
+.el-menu-item.is-active { background: rgba(91, 91, 214, 0.08); }
+.dark .el-menu-item.is-active { background: rgba(91, 91, 214, 0.18); }
+
+.el-dialog.glass-modal { background: rgba(255, 255, 255, 0.92); backdrop-filter: blur(20px); border: 1px solid rgba(148, 163, 184, 0.25); }
+html.dark .el-dialog.glass-modal { background: rgba(30, 30, 40, 0.92); border: 1px solid rgba(255, 255, 255, 0.08); }
+
+.vh-app-root, #app { font-feature-settings: 'tnum' 1, 'cv01' 1; }
+h1, h2 { letter-spacing: -0.02em; }
+
+.sidebar-brand-title { color: #1f2430; }
+html.dark .sidebar-brand-title { color: #f3f4f6; }
+.sidebar-brand-icon { background: linear-gradient(135deg, #5b5bd6, #4a4ac2); box-shadow: 0 1px 2px rgba(91, 91, 214, 0.3); }
+
+.sms-bubble-in { background: var(--ui-surface-strong); border: 1px solid var(--ui-border); }
+.sms-bubble-out { background: linear-gradient(135deg, #5b5bd6, #4a4ac2); color: #fff; }
+html.dark .sms-bubble-out { background: linear-gradient(135deg, #565bc9, #45469e); }
+
+/* VoHive-style modal surfaces */
+.el-dialog.glass-modal,
+.el-message-box {
+  border-radius: 16px !important;
+  border: 1px solid var(--ui-border) !important;
+  box-shadow: var(--ui-shadow-lg) !important;
+  overflow: hidden;
+}
+.el-dialog.glass-modal {
+  background: var(--ui-surface-strong);
+  backdrop-filter: blur(20px);
+}
+html.dark .el-dialog.glass-modal { background: rgba(30, 30, 40, 0.92); }
+.el-dialog.glass-modal .el-dialog__header { padding: 20px 24px 12px; margin-right: 0; }
+.el-dialog.glass-modal .el-dialog__title { font-size: 1.05rem; font-weight: 700; letter-spacing: -0.01em; }
+.el-dialog.glass-modal .el-dialog__body { padding: 8px 24px 16px; }
+.el-dialog.glass-modal .el-dialog__footer { padding: 12px 24px 20px; }
+.el-message-box {
+  background: var(--ui-surface-strong);
+  backdrop-filter: blur(20px);
+}
+html.dark .el-message-box { background: rgba(30, 30, 40, 0.95); }
+.el-message-box__title { font-weight: 700; }
+.el-message-box__btns { padding: 0 24px 20px; }
+.el-overlay-dialog .el-dialog, .el-overlay-message-box .el-message-box { border-radius: 16px; }
+
+/* Disabled buttons must look disabled in both themes */
+.el-button.is-disabled,
+.el-button.is-disabled:hover,
+.el-button.is-disabled:focus,
+.el-button.is-disabled:active {
+  opacity: 0.5 !important;
+  cursor: not-allowed !important;
+}
+html.dark .el-button.is-disabled { opacity: 0.45 !important; }
+
+/* Card-like table surface for incidents */
+.ui-table { background: transparent; }
+.ui-table .el-table__header th.el-table__cell {
+  background: transparent !important;
+  border-bottom: 1px solid var(--ui-border) !important;
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: var(--ui-text-muted);
+  padding: 10px 0;
+}
+.ui-table .el-table__body td.el-table__cell {
+  border-bottom: 1px solid var(--ui-border-soft, rgba(128,128,128,0.12)) !important;
+  padding: 12px 0;
+}
+.ui-table .el-table__row:hover > td.el-table__cell { background: rgba(91,91,214,0.05) !important; }
+.ui-table::before { display: none; }
+
+/* SMS per-message delete: hover/focus on capable devices, always visible on touch */
+.sms-msg-delete { opacity: 0; }
+@media (hover: hover) {
+  .sms-msg:hover .sms-msg-delete,
+  .sms-msg-delete:focus-visible { opacity: 1; }
+}
+@media (hover: none) {
+  .sms-msg-delete { opacity: .65; }
+}
+
+/* Signal history chart */
+.signal-chart { display: block; overflow: visible; }
+.signal-line { fill: none; stroke: #5b5bd6; stroke-width: 1.6; stroke-linejoin: round; stroke-linecap: round; }
+.signal-area { fill: rgba(91, 91, 214, 0.12); stroke: none; }
+.signal-grid { stroke: rgba(148, 163, 184, 0.28); stroke-width: 1; stroke-dasharray: 3 4; }
+.signal-gap { fill: rgba(239, 68, 68, 0.16); }
+.signal-cursor { stroke: rgba(100, 116, 139, 0.7); stroke-width: 1; }
+html.dark .signal-line { stroke: #a5a6f6; }
+html.dark .signal-area { fill: rgba(165, 166, 246, 0.14); }
+
+/* Verification code chip under an SMS bubble */
+.sms-code { border-radius: 999px; padding: 1px 8px; font-weight: 600; color: #4a4ac2; background: rgba(91, 91, 214, 0.1); border: 1px solid rgba(91, 91, 214, 0.2); }
+.sms-code:hover { background: rgba(91, 91, 214, 0.18); }
+html.dark .sms-code { color: #c3c4fa; background: rgba(165, 166, 246, 0.12); border-color: rgba(165, 166, 246, 0.25); }
+
+/* Call log: keep the row actions compact so the number and details keep their room on phones */
+.call-actions .el-button { padding: 5px 6px; margin-left: 2px; }

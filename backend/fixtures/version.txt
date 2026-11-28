@@ -1,0 +1,1 @@
+Asterisk 20.15.2 built by buildozer @ build-3-23-x86_64 on a x86_64 running Linux on 2025-12-01 21:28:24 UTC

@@ -1,0 +1,2 @@
+PJSIP/1002-00000012!from-lan!10086!1!Up!Dial!Quectel/quectel0/10086,60!1002!!!3!35!6f1c2a44-0d3b-4c58-9a51-2f3c5b7d9e10!1795400000.18
+Quectel/quectel0-0100000004!incoming-mobile!s!1!Up!AppDial!(Outgoing Line)!10086!!!3!35!6f1c2a44-0d3b-4c58-9a51-2f3c5b7d9e10!1795400000.19
