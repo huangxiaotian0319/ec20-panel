@@ -5,6 +5,7 @@ Usage: fake_lpac.py --state <json file> <lpac arguments...>
 The state file holds the simulated eUICC; {"euicc": false} simulates an ordinary SIM card.
 """
 import json
+import os
 import sys
 
 
@@ -14,7 +15,9 @@ def out(code, message, data):
 
 
 def main():
-    path, args = sys.argv[2], sys.argv[3:]
+    # one simulated card per modem: {suffix} in the path is empty for the first modem and -<id> for the others
+    modem = os.environ.get('EC20_MODEM', '')
+    path, args = sys.argv[2].replace('{suffix}', '' if modem in ('', 'quectel0') else '-' + modem), sys.argv[3:]
     try:
         state = json.load(open(path))
     except (OSError, ValueError):

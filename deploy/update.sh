@@ -1,16 +1,20 @@
 #!/bin/sh
 # Update an installed gateway from a staged copy of this repository (BusyBox sh, runs on the router).
 #   update.sh <staging dir>    backend + configuration; also the web UI when <staging dir>/www/index.html exists
-#   update.sh --rollback       back to the backend that ran before the last update
+#   update.sh --rollback       back to the backend (with its modem configuration and watchdog) that ran before the last update
 # Staging dir: backend/ deploy/ compose.yaml Dockerfile.panel [www/ = built web UI (web/dist)]
 # Nothing live is touched until the tests, the candidate image checks, the real-Asterisk self-test and the
-# idle gate have passed. A backend that does not start is replaced by the previous one automatically.
+# idle gate have passed. A backend that does not start, or under which a modem that was ready does not
+# become ready again, is replaced by the previous one automatically.
 set -eu
 BASE=${EC20_BASE:-/opt/asterisk-ec20-lan}
 PREV="$BASE/backups/panel-prev"
 PREV_IMAGE=local/asterisk-ec20:panel-prev
 CANDIDATE=local/asterisk-ec20:panel-candidate
-FILES='server.py panelapi.py sms.py diagnostics.py eventlog.py calls.py modem.py metrics.py esim.py'
+FILES='server.py panelapi.py sms.py diagnostics.py eventlog.py calls.py modem.py modems.py metrics.py esim.py'
+# Host files that belong to a version: restored together with the backend.
+HOST='watchdog.sh watchdog-run.sh'
+HOTPLUG=/etc/hotplug.d/net/99-ec20-no-internet
 MODE=${1:-}
 [ -n "$MODE" ] || { echo 'usage: update.sh <staging dir> | --rollback' >&2; exit 2; }
 
@@ -28,24 +32,46 @@ wait_api() {  # $1 = attempts, 2 s apart
   return 1
 }
 
-wait_modem() {  # up to 180 s
+driver_devices() {  # the modems the running driver knows, one id per line
+  cli 'quectel show devices' | awk '$1 ~ /^quectel[0-9]$/ {print $1}'
+}
+
+ready_devices() {  # the modems that are Free with voice and SMS, on one line
+  out=''
+  for d in $(driver_devices); do
+    state=$(cli "quectel show device state $d" || :)
+    if [ "$(field State "$state")" = Free ] && [ "$(field Voice "$state")" = Yes ] && [ "$(field SMS "$state")" = Yes ]; then out="$out $d"; fi
+  done
+  printf '%s\n' "$out"
+}
+
+wait_modems() {  # $1 = modems that must be ready again, $2 = seconds
+  [ -n "${1# }" ] || return 0
   i=0
-  while [ "$i" -lt 36 ]; do
-    state=$(cli 'quectel show device state quectel0' || :)
-    if [ "$(field State "$state")" = Free ] && [ "$(field Voice "$state")" = Yes ] && [ "$(field SMS "$state")" = Yes ]; then return 0; fi
-    i=$((i + 1)); sleep 5
+  while [ "$i" -lt "$2" ]; do
+    now_ready=" $(ready_devices) "
+    missing=''
+    for d in $1; do
+      case "$now_ready" in *" $d "*) ;; *) missing="$missing $d";; esac
+    done
+    [ -n "$missing" ] || return 0
+    i=$((i + 5)); sleep 5
   done
   return 1
 }
 
-idle_gate() {  # same rules as the watchdog: hold the shared lock, no call, no modem task
+idle_gate() {  # same rules as the watchdog: hold the shared lock, no call, no task on any modem
   exec 8>"$BASE/data/ec20-repair.lock"
   flock -n 8 || die 'monitor or repair is busy; retry in a minute'
   core=$(cli 'core show channels count' || :)
   printf '%s\n' "$core" | grep -q '^0 active channels$' || die 'a call is active (or state unknown); retry later'
-  state=$(cli 'quectel show device state quectel0' || :)
-  for key in 'Calls/Channels' 'Tasks in queue' 'Commands in queue'; do
-    [ "$(field "$key" "$state")" = 0 ] || die "modem busy or state unknown ($key); retry later"
+  known=$(driver_devices)
+  [ -n "$known" ] || die 'the modem driver does not answer; retry later'
+  for d in $known; do
+    state=$(cli "quectel show device state $d" || :)
+    for key in 'Calls/Channels' 'Tasks in queue' 'Commands in queue'; do
+      [ "$(field "$key" "$state")" = 0 ] || die "modem $d busy or state unknown ($key); retry later"
+    done
   done
 }
 
@@ -56,6 +82,14 @@ restore_prev() {  # every step is attempted; nonzero when any failed
   done
   for f in compose.yaml Dockerfile.panel config/modules.conf config/cdr.conf; do cp "$PREV/$f" "$BASE/$f" || rc=1; done
   [ -f "$PREV/config/cdr_sqlite3_custom.conf" ] || rm -f "$BASE/config/cdr_sqlite3_custom.conf"
+  # The modem configuration and the host watchdog go back with the backend they belong to.
+  [ ! -f "$PREV/config/quectel.conf" ] || cp "$PREV/config/quectel.conf" "$BASE/config/quectel.conf" || rc=1
+  for f in $HOST; do [ ! -f "$PREV/host/$f" ] || cp "$PREV/host/$f" "$BASE/$f" || rc=1; done
+  [ ! -f "$PREV/host/99-ec20-no-internet" ] || cp "$PREV/host/99-ec20-no-internet" "$HOTPLUG" || rc=1
+  # A backend from before 2.3 has one outgoing line: its dialplan has no per-modem contexts.
+  if ! grep -q 'modems' "$PREV/panel/server.py" 2>/dev/null; then
+    sed -i '/^context=from-lan-quectel[0-9]$/d' "$BASE/config/pjsip.conf" || rc=1
+  fi
   docker tag "$PREV_IMAGE" local/asterisk-ec20:panel || rc=1
   docker compose -f "$BASE/compose.yaml" up -d --no-build asterisk || rc=1
   wait_api 30 || rc=1
@@ -80,7 +114,8 @@ if [ "$MODE" = '--rollback' ]; then
   say 'restoring the previous backend, compose file and Asterisk module list'
   restore_prev || die 'the previous backend did not answer either; inspect the containers now'
   say 'previous backend API is answering'
-  wait_modem || say 'WARNING: modem not ready after 180 s (the watchdog keeps monitoring)'
+  sleep 5
+  wait_modems "$(driver_devices | tr '\n' ' ')" 180 || say 'WARNING: not every modem is ready after 180 s (the watchdog keeps monitoring)'
   exec 8>&-
   "$BASE/watchdog-run.sh" || :
   say 'rollback complete (the web UI was not changed; pages of newer features will show errors)'
@@ -93,20 +128,22 @@ STAGE=$MODE
 . "$BASE/.env"
 [ -n "${EC20_PUBLIC_HOST:-}" ] && [ -n "${EC20_LAN_HOST:-}" ] || die "EC20_PUBLIC_HOST and EC20_LAN_HOST must be set in $BASE/.env"
 for f in $FILES; do [ -f "$STAGE/backend/$f" ] || die "missing staged file backend/$f"; done
-for f in backend/tests/test_panelapi.py backend/tests/test_features.py backend/fixtures/fake_lpac.py deploy/verify.py deploy/selftest.sh deploy/update-ui.sh compose.yaml Dockerfile.panel; do
+for f in backend/tests/test_panelapi.py backend/tests/test_features.py backend/tests/test_modems.py backend/tests/test_watchdog.py \
+         backend/fixtures/fake_lpac.py backend/fixtures/fakeusb.py backend/fixtures/fake_docker.py deploy/verify.py deploy/selftest.sh deploy/update-ui.sh \
+         watchdog/watchdog.sh watchdog/watchdog-run.sh watchdog/notify.py watchdog/99-ec20-no-internet compose.yaml Dockerfile.panel; do
   [ -f "$STAGE/$f" ] || die "missing staged file $f"
 done
-for dev in "${EC20_AUDIO_TTY:-/dev/ttyUSB1}" "${EC20_DATA_TTY:-/dev/ttyUSB2}" "${EC20_SIDE_TTY:-/dev/ttyUSB3}"; do
-  [ -c "$dev" ] || die "serial port $dev does not exist; the container could not start (check EC20_*_TTY in $BASE/.env)"
-done
 docker compose -f "$STAGE/compose.yaml" --env-file "$BASE/.env" config -q || die 'staged compose.yaml is not valid with this .env'
-say 'staged files, .env, serial ports and compose file checked'
+for f in $HOST; do sh -n "$STAGE/watchdog/$f" || die "watchdog/$f has a syntax error"; done
+# The checks below run in containers without privileges: the staged sources must be readable by them.
+chmod -R a+rX "$STAGE/backend" "$STAGE/watchdog" "$STAGE/deploy"
+say 'staged files, .env and compose file checked'
 
-say 'running backend tests inside the production image'
-docker run --rm --network none --cap-drop ALL --read-only --tmpfs /tmp -e PYTHONDONTWRITEBYTECODE=1 \
-  -v "$STAGE/backend:/src:ro" local/asterisk-ec20:panel sh -c \
-  'python3 /src/tests/test_panelapi.py && python3 /src/tests/test_features.py && python3 /src/tests/test_diagnostics.py && python3 /src/tests/test_eventlog.py' \
-  || die 'backend tests failed in the production image'
+say 'running backend and watchdog tests inside the production image'
+docker run --rm --network none --cap-drop ALL --read-only --tmpfs /tmp:exec -e PYTHONDONTWRITEBYTECODE=1 \
+  -v "$STAGE/backend:/src:ro" -v "$STAGE/watchdog:/watchdog:ro" local/asterisk-ec20:panel sh -c \
+  'for t in panelapi features modems diagnostics eventlog watchdog; do python3 /src/tests/test_$t.py || exit 1; done' \
+  > "$BASE/panel-update-tests.log" 2>&1 || { tail -30 "$BASE/panel-update-tests.log"; die "tests failed in the production image, see $BASE/panel-update-tests.log"; }
 
 say 'building the candidate image'
 BUILD=$(mktemp -d)
@@ -126,39 +163,73 @@ docker run --rm --network none --cap-drop ALL --read-only --tmpfs /tmp -e PYTHON
   cd /opt/ec20-panel
   test -x sms.py
   for f in '"$FILES"'; do cmp -s "$f" "/tested/$f"; done
-  python3 -c "import sys; sys.path.insert(0, \"/opt/ec20-panel\"); import server, panelapi, calls, modem, metrics, esim; assert server.panelapi is panelapi and esim.LPAC"
+  python3 -c "import sys; sys.path.insert(0, \"/opt/ec20-panel\"); import server, panelapi, calls, modem, modems, metrics, esim; assert server.panelapi is panelapi and esim.LPAC"
   lpac version | grep -q "\"code\":0"
 ' || die 'candidate image check failed'
-say 'running the self-test inside the candidate (real Asterisk: SMS hand-off, CDR, blacklist dialplan)'
+# The backend reaches the modems through device nodes it creates itself. Rehearse that with the exact
+# permissions of the compose file, on a USB serial number no device has: the open must get past the
+# device rule (no such device), and a device outside the rule must stay closed.
+docker run --rm --network none --cap-drop ALL --cap-add MKNOD --security-opt no-new-privileges --device-cgroup-rule 'c 188:* rwm' "$CANDIDATE" python3 -c '
+import errno, os, stat
+os.mkdir("/dev/ec20")
+def attempt(major, minor):
+    path = "/dev/ec20/t-%d-%d" % (major, minor)
+    os.mknod(path, stat.S_IFCHR | 0o600, os.makedev(major, minor))
+    try:
+        os.close(os.open(path, os.O_RDWR | os.O_NONBLOCK | os.O_NOCTTY))
+        return 0
+    except OSError as error:
+        return error.errno
+assert attempt(188, 511) in (0, errno.ENXIO, errno.ENODEV), "USB serial ports are not reachable through device nodes"
+assert attempt(10, 237) == errno.EPERM, "the device rule does not confine the container"
+' || die 'this Docker cannot give the container access to USB serial ports by rule (device nodes + device_cgroup_rules); nothing was changed'
+say 'running the self-test inside the candidate (real Asterisk: SMS hand-off, CDR, blacklist, two modems)'
 docker run --rm --network none --cap-drop ALL --tmpfs /var/lib/asterisk/db -e PYTHONDONTWRITEBYTECODE=1 \
   -v "$STAGE/deploy:/t:ro" "$CANDIDATE" sh /t/selftest.sh \
   || die 'self-test failed; the candidate would break calls or SMS'
-say 'candidate verified: files identical, modules import, lpac runs, self-test passed'
+say 'candidate verified: files identical, modules import, lpac runs, device access by rule works, self-test passed'
 
 idle_gate
 say 'idle gate passed; saving the rollback slot'
 rm -rf "$PREV.new"
 mkdir -p "$PREV.new/panel" "$PREV.new/config"
 for f in $FILES; do [ ! -f "$BASE/panel/$f" ] || cp "$BASE/panel/$f" "$PREV.new/panel/$f"; done
-for f in compose.yaml Dockerfile.panel config/modules.conf config/cdr.conf; do cp "$BASE/$f" "$PREV.new/$f"; done
+for f in compose.yaml Dockerfile.panel config/modules.conf config/cdr.conf config/quectel.conf; do cp "$BASE/$f" "$PREV.new/$f"; done
 [ ! -f "$BASE/config/cdr_sqlite3_custom.conf" ] || cp "$BASE/config/cdr_sqlite3_custom.conf" "$PREV.new/config/"
+mkdir "$PREV.new/host"
+for f in $HOST; do cp "$BASE/$f" "$PREV.new/host/$f"; done
+[ ! -f "$HOTPLUG" ] || cp "$HOTPLUG" "$PREV.new/host/99-ec20-no-internet"
 rm -rf "$PREV"
 mv "$PREV.new" "$PREV"
 docker tag local/asterisk-ec20:panel "$PREV_IMAGE"
+READY_BEFORE=$(ready_devices)
+say "modems ready before the switch:${READY_BEFORE:- none}"
 
-say 'switching backend'
-if ! switch_to_candidate; then
-  say 'new backend did not start or answer within 60 s; restoring the previous one'
+abort_restored() {  # $1 = what went wrong
+  say "$1; restoring the previous backend"
   if restore_prev; then
+    sleep 5
+    wait_modems "$READY_BEFORE" 180 || say 'WARNING: not every modem is ready again after 180 s (the watchdog keeps monitoring)'
     exec 8>&-
+    "$BASE/watchdog-run.sh" || :
     die 'update aborted; previous backend restored and answering'
   fi
   exec 8>&-
   die 'update aborted and RESTORE FAILED: inspect the containers now'
-fi
+}
+
+say 'switching backend'
+switch_to_candidate || abort_restored 'the new backend did not start or answer within 60 s'
 say 'backend API is answering'
-if wait_modem; then say 'modem channel is Free; voice and SMS ready'
-else say 'WARNING: modem not ready after 180 s (the watchdog keeps monitoring)'; fi
+sleep 5
+# Phone service must come back by itself: every modem that was ready before has to be ready again.
+if wait_modems "$READY_BEFORE" 150; then say "modems ready after the switch:$(ready_devices)"
+else abort_restored "not ready again within 150 s:$missing"; fi
+# The host side of this version: watchdog (checks every modem) and the rule that keeps wwan interfaces down.
+for f in $HOST; do cp "$STAGE/watchdog/$f" "$BASE/$f"; chmod 700 "$BASE/$f"; done
+cp "$STAGE/watchdog/notify.py" "$BASE/data/watchdog-notify.py"
+chmod 600 "$BASE/data/watchdog-notify.py"
+[ ! -f "$HOTPLUG" ] || cp "$STAGE/watchdog/99-ec20-no-internet" "$HOTPLUG"
 exec 8>&-
 "$BASE/watchdog-run.sh" || :
 for f in update.sh update-ui.sh; do cp "$STAGE/deploy/$f" "$BASE/$f"; chmod 700 "$BASE/$f"; done

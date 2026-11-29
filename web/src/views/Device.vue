@@ -10,6 +10,7 @@ import { useSensitiveVisibility } from '../composables/useSensitiveVisibility'
 import { useRepair } from '../composables/useRepair'
 import { useRouter } from 'vue-router'
 import { modemStateLabel, registrationLabel, providerLabel, signalLevelLabel } from '../utils/labels'
+import { useModemsStore } from '../stores/modems'
 import PageHeader from '../components/PageHeader.vue'
 import StatusLight from '../components/StatusLight.vue'
 import SignalBars from '../components/SignalBars.vue'
@@ -23,6 +24,7 @@ import { Eye24Regular, EyeOff24Regular, Copy24Regular } from '@vicons/fluent'
 import { Refresh } from '@element-plus/icons-vue'
 
 const diag = useDiagnosticsStore()
+const modems = useModemsStore()
 const d = computed(() => diag.data)
 const device = ref<any>(null)
 const devErr = ref('')
@@ -32,7 +34,7 @@ const router = useRouter()
 const { busy: repairBusy, canRun: canRepair, hint: repairHint, run: runRepair } = useRepair()
 
 async function loadDevice() {
-  try { device.value = await apiGet('/device'); devErr.value = '' } catch (e: any) { devErr.value = e.message }
+  try { device.value = await apiGet(modems.scoped('/device')); devErr.value = '' } catch (e: any) { devErr.value = e.message }
   finally { loading.value = false }
 }
 usePolling(loadDevice, 10000)
@@ -59,7 +61,7 @@ const rawData = ref<any>(null)
 const rawLoading = ref(false)
 async function loadRaw() {
   rawLoading.value = true
-  try { rawData.value = await apiGet(`/raw?name=${rawName.value}`) } catch (e: any) { ElMessage.error(e.message) } finally { rawLoading.value = false }
+  try { rawData.value = await apiGet(modems.scoped(`/raw?name=${rawName.value}`)) } catch (e: any) { ElMessage.error(e.message) } finally { rawLoading.value = false }
 }
 
 const smscDecoded = computed(() => decodeUcs2Hex(device.value?.smsc))
@@ -74,7 +76,7 @@ function hasVal(v: any) { return v != null && String(v) !== '' }
 
 <template>
   <div>
-    <PageHeader title="设备" subtitle="Quectel EC20 4G 模组状态与维护">
+    <PageHeader title="设备" :subtitle="modems.multiple ? `${modems.current?.label || ''} · 4G 模组状态与维护（在顶部切换模组）` : 'Quectel EC20 4G 模组状态与维护'">
       <template #actions>
         <el-button @click="diag.refresh(); loadDevice(); cellular?.load(true); chart?.load()" :loading="diag.loading || loading"><el-icon class="mr-1"><Refresh /></el-icon>刷新</el-button>
       </template>
@@ -87,6 +89,7 @@ function hasVal(v: any) { return v != null && String(v) !== '' }
         <div class="min-w-0 flex-1">
           <div class="flex items-center gap-2 flex-wrap">
             <h2 class="text-lg font-bold text-gray-900 dark:text-white">Quectel {{ device?.model || 'EC20F' }}</h2>
+            <el-tag v-if="modems.multiple" size="small" effect="plain" data-testid="device-modem">{{ modems.current?.label }}</el-tag>
             <StatusLight :tone="device?.ready ?? d?.ready ? 'ok' : 'warn'" />
             <span class="text-sm text-gray-600 dark:text-gray-300">{{ stateText }}</span>
           </div>

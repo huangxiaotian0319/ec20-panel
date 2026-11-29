@@ -30,6 +30,8 @@ export interface DiagnosticsLike {
   usb_control?: boolean
   ready?: boolean
   safe_to_repair?: boolean
+  device?: string
+  own_channels?: number | null
   errors?: string[]
   host?: {
     checked_at?: number
@@ -49,7 +51,7 @@ export interface DiagnosticsLike {
     last_sent_at?: number | null
     enabled?: number | null
   } | null
-  repair?: { id?: string; state?: string; message?: string; updated_at?: number } | null
+  repair?: { id?: string; state?: string; message?: string; updated_at?: number; device?: string } | null
   recoveries?: { at: number; action: string }[]
   checked_at?: number
 }

@@ -16,12 +16,15 @@ from http.server import ThreadingHTTPServer
 BACKEND = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(BACKEND))
 FIXTURES = BACKEND / 'fixtures'
+sys.path.insert(0, str(FIXTURES))
 
 import panelapi
 import server
 import sms
 import diagnostics
 import eventlog
+import modems
+import fakeusb
 
 PASSWORD = 'correct-horse-battery'
 D0 = 1795363200  # 2026-11-23 00:00:00 +08:00
@@ -340,6 +343,11 @@ class HttpTests(unittest.TestCase):
         sms.CFG = cls.data / 'panel-sms-config.json'
         diagnostics.DATA = cls.data
         eventlog.DATA = cls.data
+        # one EC20 on USB port 1-4, as on a gateway with a single modem
+        modems.DATA = cls.data
+        fakeusb.use(modems, cls.tmp.name)
+        fakeusb.plug(cls.tmp.name, '1-4')
+        modems.sync()
         (cls.data / 'panel-pjsip-base.conf').write_text(
             '[transport-udp]\ntype=transport\nprotocol=udp\nbind=0.0.0.0:5060\nallow_reload=yes\n')
         (cls.etc / 'pjsip.conf').write_text(
@@ -357,7 +365,7 @@ class HttpTests(unittest.TestCase):
         diagnostics.configure(cls.cli, sms)
         panelapi.configure(cli=cls.cli, load=server.load, persist=server.persist, lock=server.LOCK,
                            auth=server.AUTH, change_password=server.change_panel_password,
-                           sms=sms, diagnostics=diagnostics, eventlog=eventlog)
+                           sms=sms, diagnostics=diagnostics, eventlog=eventlog, modems=modems, apply_modems=server.apply_modems)
         cls.httpd = ThreadingHTTPServer(('127.0.0.1', 0), panelapi.Handler)
         cls.port = cls.httpd.server_address[1]
         cls.thread = threading.Thread(target=cls.httpd.serve_forever, daemon=True)
@@ -374,8 +382,7 @@ class HttpTests(unittest.TestCase):
         panelapi.THROTTLE = panelapi.Throttle()
         panelapi.CACHE = panelapi.Cache()
         panelapi.DEV = False
-        diagnostics._cache = None
-        diagnostics._cache_at = 0
+        diagnostics._cache = {}
         server.AUTH.clear()
         server.AUTH.update({'username': 'admin', 'password': PASSWORD})
         self.cli.commands.clear()
@@ -714,8 +721,7 @@ class HttpTests(unittest.TestCase):
         self.assertFalse(any('quectel restart' in cmd or 'AT+CFUN' in cmd
                              for cmd in self.cli.commands))
         self.cli.overrides['core show channels count'] = '1 active channels\n'
-        diagnostics._cache = None
-        diagnostics._cache_at = 0
+        diagnostics._cache = {}
         s, h, b = c.call_json('POST', '/api/modem/reboot', {})
         self.assertEqual(s, 409)
 
@@ -882,9 +888,10 @@ class HttpTests(unittest.TestCase):
         import io
         body = '长' * 300
         b64 = base64.b64encode(body.encode('utf-8')).decode()
-        stdin = io.StringIO('agi_callerid: 10010\nagi_x: y\n\n'
+        stdin = io.StringIO('agi_callerid: 10010\nagi_calleridname: quectel0\nagi_x: y\n\n'
                             '200 result=1 (' + b64 + ')\n'
-                            '200 result=1 (agi-ts-1)\n')
+                            '200 result=1 (agi-ts-1)\n'
+                            '200 result=1 (quectel1)\n')
         out = io.StringIO()
         old_stdin = sys.stdin
         sys.stdin = stdin
@@ -894,12 +901,13 @@ class HttpTests(unittest.TestCase):
         finally:
             sys.stdin = old_stdin
         self.assertEqual(out.getvalue().splitlines(),
-                         ['GET FULL VARIABLE ${SMS_BASE64}', 'GET FULL VARIABLE ${SMS_TS}'])
+                         ['GET FULL VARIABLE ${SMS_BASE64}', 'GET FULL VARIABLE ${SMS_TS}', 'GET FULL VARIABLE ${QUECTELNAME}'])
         with sms.connect() as conn:
-            rows = conn.execute("SELECT number,body,source_ts FROM messages WHERE direction='in' AND number='10010'").fetchall()
+            rows = conn.execute("SELECT number,body,source_ts,device FROM messages WHERE direction='in' AND number='10010'").fetchall()
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]['body'], body)
         self.assertEqual(rows[0]['source_ts'], 'agi-ts-1')
+        self.assertEqual(rows[0]['device'], 'quectel1')   # the modem the driver named, not the default one
 
 
 if __name__ == '__main__':

@@ -21,8 +21,10 @@ jobs:
         run: |
           python3 backend/tests/test_panelapi.py
           python3 backend/tests/test_features.py
+          python3 backend/tests/test_modems.py
           python3 backend/tests/test_diagnostics.py
           python3 backend/tests/test_eventlog.py
+          python3 backend/tests/test_watchdog.py
       - name: Shell syntax
         run: |
           for f in deploy/*.sh watchdog/*.sh; do sh -n "$f"; done

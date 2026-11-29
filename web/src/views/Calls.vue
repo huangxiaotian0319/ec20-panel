@@ -7,15 +7,21 @@ import { fmtDateTime, fmtTime, formatDuration, fmtRelative } from '../utils/form
 import { callStatusLabel, callTone } from '../utils/labels'
 import { copyText } from '../utils/clipboard'
 import { validateSmsNumber } from '../utils/validate'
+import { useModemsStore } from '../stores/modems'
 import PageHeader from '../components/PageHeader.vue'
 import ErrorState from '../components/ErrorState.vue'
 import ListSkeleton from '../components/ListSkeleton.vue'
 import EmptyState from '../components/EmptyState.vue'
+import ModemTag from '../components/ModemTag.vue'
+import ModemFilter from '../components/ModemFilter.vue'
 import { CallInbound24Regular, CallOutbound24Regular, CallMissed24Regular, CallProhibited24Regular, Delete24Regular, Mail24Regular, Prohibited24Regular, Copy24Regular } from '@vicons/fluent'
 import { Refresh } from '@element-plus/icons-vue'
 
 const router = useRouter()
+const modems = useModemsStore()
 const kind = ref('all')
+const device = ref('')   // '' = every modem
+const scope = () => (device.value ? `&device=${device.value}` : '')
 const kinds = [{ value: 'all', label: '全部通话' }, { value: 'missed', label: '未接来电' }, { value: 'in', label: '呼入' }, { value: 'out', label: '呼出' }]
 const data = ref<any>(null)
 const items = ref<any[]>([])
@@ -31,7 +37,7 @@ async function load(silent = false) {
   if (!silent) loading.value = true
   try {
     // keep everything already paged in: refresh as many rows as are on screen
-    const r = await apiGet(`/calls?kind=${kind.value}&limit=${Math.min(200, Math.max(30, items.value.length))}`)
+    const r = await apiGet(`/calls?kind=${kind.value}&limit=${Math.min(200, Math.max(30, items.value.length))}` + scope())
     data.value = r; items.value = r.items; more.value = r.has_more; err.value = ''
   } catch (e: any) { err.value = e.message } finally { loading.value = false }
 }
@@ -40,7 +46,7 @@ async function loadMore() {
   if (!last) return
   busy.value = true
   try {
-    const r = await apiGet(`/calls?kind=${kind.value}&limit=30&before=${last.cursor}`)
+    const r = await apiGet(`/calls?kind=${kind.value}&limit=30&before=${last.cursor}` + scope())
     items.value = [...items.value, ...r.items]; more.value = r.has_more
   } catch (e: any) { ElMessage.error(e.message) } finally { busy.value = false }
 }
@@ -94,6 +100,7 @@ async function remove(c: any) {
   <div>
     <PageHeader title="通话记录" subtitle="经 SIM 卡呼入和呼出的电话">
       <template #actions>
+        <ModemFilter v-model="device" @change="onFilter" />
         <el-select v-model="kind" class="w-32" aria-label="筛选" @change="onFilter"><el-option v-for="k in kinds" :key="k.value" :label="k.label" :value="k.value" /></el-select>
         <el-button @click="load()" :loading="loading"><el-icon class="mr-1"><Refresh /></el-icon>刷新</el-button>
       </template>
@@ -119,6 +126,7 @@ async function remove(c: any) {
                   <span class="font-semibold font-mono text-gray-900 dark:text-white">{{ c.number || '未知号码' }}</span>
                   <el-tag size="small" :type="callTone(c.direction, c.status)" effect="plain">{{ callStatusLabel(c.direction, c.status) }}</el-tag>
                   <el-tag v-if="c.number && c.status !== 'blocked' && isBlocked(c.number)" size="small" type="info" effect="plain">已在黑名单</el-tag>
+                  <ModemTag :device="c.device" :label="c.device_label" />
                 </div>
                 <div class="text-xs text-gray-500 dark:text-gray-400 mt-0.5">
                   <span :title="fmtDateTime(c.started)">{{ fmtTime(c.started) }}</span> · {{ detail(c) }}<template v-if="c.extension"> · 分机 {{ c.extension }}</template>
@@ -127,7 +135,7 @@ async function remove(c: any) {
               <div class="call-actions flex items-center shrink-0">
                 <template v-if="c.number">
                   <el-tooltip content="复制号码" placement="top"><el-button text size="small" aria-label="复制号码" @click="copyText(c.number)"><el-icon><Copy24Regular /></el-icon></el-button></el-tooltip>
-                  <el-tooltip content="发短信" placement="top"><el-button text size="small" aria-label="发短信" @click="router.push('/sms?number=' + encodeURIComponent(c.number))"><el-icon><Mail24Regular /></el-icon></el-button></el-tooltip>
+                  <el-tooltip content="发短信" placement="top"><el-button text size="small" aria-label="发短信" @click="router.push('/sms?number=' + encodeURIComponent(c.number) + (c.device ? '&device=' + c.device : ''))"><el-icon><Mail24Regular /></el-icon></el-button></el-tooltip>
                   <el-tooltip v-if="c.direction === 'in' && !isBlocked(c.number)" content="加入黑名单" placement="top"><el-button text size="small" aria-label="加入黑名单" :disabled="busy" @click="block(c.number)"><el-icon><Prohibited24Regular /></el-icon></el-button></el-tooltip>
                 </template>
                 <el-tooltip content="删除记录" placement="top"><el-button text size="small" type="danger" aria-label="删除记录" :disabled="busy" @click="remove(c)"><el-icon><Delete24Regular /></el-icon></el-button></el-tooltip>
@@ -153,7 +161,7 @@ async function remove(c: any) {
         </div>
         <div class="ui-card p-5">
           <h3 class="font-bold text-gray-900 dark:text-white mb-1">来电黑名单</h3>
-          <p class="text-xs text-gray-500 dark:text-gray-400 mb-3">名单里的号码打来时直接挂断，分机不响铃，也不推送。大陆手机号带不带 +86 都算同一个。</p>
+          <p class="text-xs text-gray-500 dark:text-gray-400 mb-3">名单里的号码打来时直接挂断，分机不响铃，也不推送。大陆手机号带不带 +86 都算同一个。<template v-if="modems.list.length > 1">黑名单对所有模组生效。</template></p>
           <div class="flex gap-2 mb-3">
             <el-input v-model="newNumber" placeholder="输入要拦截的号码" clearable @keyup.enter="block(newNumber.trim())" />
             <el-button type="primary" :disabled="!newNumber.trim() || busy" @click="block(newNumber.trim())">拦截</el-button>

@@ -132,6 +132,9 @@ def init():
  with connect() as c:
   c.execute('PRAGMA journal_mode=WAL')
   c.execute('CREATE TABLE IF NOT EXISTS messages (id TEXT PRIMARY KEY, direction TEXT, number TEXT, body TEXT, created REAL, status TEXT, detail TEXT DEFAULT "", source_ts TEXT DEFAULT "", bark_status TEXT DEFAULT "", attempts INTEGER DEFAULT 0, next_try REAL DEFAULT 0)')
+  # the modem a message was received on or sent from; rows from before several modems were supported belong to the first one
+  if 'device' not in [r[1] for r in c.execute('PRAGMA table_info(messages)')]:
+   c.execute("ALTER TABLE messages ADD COLUMN device TEXT NOT NULL DEFAULT 'quectel0'")
   c.execute('CREATE TABLE IF NOT EXISTS bark_batches(message_id TEXT PRIMARY KEY)')
   c.execute('CREATE TABLE IF NOT EXISTS bark_deliveries(message_id TEXT NOT NULL,target_id TEXT NOT NULL,target_name TEXT NOT NULL,status TEXT NOT NULL,attempts INTEGER NOT NULL DEFAULT 0,next_try REAL NOT NULL DEFAULT 0,PRIMARY KEY(message_id,target_id))')
   c.execute('CREATE INDEX IF NOT EXISTS bark_due ON bark_deliveries(status,next_try)')
@@ -144,14 +147,15 @@ def health():
  count=len(_active_targets())
  return {'connected':AMI_UP,'bark_configured':bool(count),'bark_count':count}
 
-def incoming(number,body,source_ts=''):
+DEVICE=re.compile(r'quectel[0-9]')
+def incoming(number,body,source_ts='',device='quectel0'):
  targets=_active_targets()
  with connect() as c:
   # Suppress only modem rereads of the same timestamped message.
-  old=c.execute('SELECT id FROM messages WHERE direction="in" AND number=? AND body=? AND source_ts=? AND created>?',(number,body,source_ts,time.time()-86400)).fetchone() if source_ts else None
+  old=c.execute('SELECT id FROM messages WHERE direction="in" AND number=? AND body=? AND source_ts=? AND device=? AND created>?',(number,body,source_ts,device,time.time()-86400)).fetchone() if source_ts else None
   if old:return old[0]
   ident=secrets.token_hex(16)
-  c.execute('INSERT INTO messages(id,direction,number,body,created,status,source_ts,bark_status) VALUES(?,?,?,?,?,?,?,?)',(ident,'in',number,body,time.time(),'received',source_ts,'pending'))
+  c.execute('INSERT INTO messages(id,direction,number,body,created,status,source_ts,bark_status,device) VALUES(?,?,?,?,?,?,?,?,?)',(ident,'in',number,body,time.time(),'received',source_ts,'pending',device))
   _snapshot_bark(c,ident,targets);_summarize_bark(c,ident)
  return ident
 
@@ -210,13 +214,20 @@ def bark(title,body):
  if result['failed']:raise RuntimeError('部分 Bark 地址推送失败')
  return True
 
+def _line(device):
+ # ' · 模组 2' when the gateway has more than one modem, so a notification tells which SIM it is about
+ try:
+  import modems
+  return ' · '+modems.label(device) if modems.multiple() else ''
+ except Exception:return ''
+
 def _deliver_bark(row):
  # Resolve only the original URL-derived target id. Editing an address never
  # forwards an older queued message to its replacement.
  target=next((x for x in _active_targets() if x['id']==row['target_id']),None)
  if target is None:return 'cancelled'
  code=extract_code(row['body'])
- try:_post_bark(target['url'],'收到短信 · '+row['number'],row['body'],**({'copy':code} if code else {}));return 'sent'
+ try:_post_bark(target['url'],'收到短信 · '+row['number']+_line(row['device']),row['body'],**({'copy':code} if code else {}));return 'sent'
  except Exception:return 'failed'
 
 def process_bark_once(now=None):
@@ -225,7 +236,7 @@ def process_bark_once(now=None):
   now=time.time() if now is None else now
   with connect() as c:
    _prepare_bark(c,_active_targets())
-   due=c.execute('SELECT d.*,m.number,m.body FROM bark_deliveries d JOIN messages m ON m.id=d.message_id WHERE d.status="pending" AND d.next_try<=? ORDER BY m.created,d.target_id LIMIT 16',(now,)).fetchall()
+   due=c.execute('SELECT d.*,m.number,m.body,m.device FROM bark_deliveries d JOIN messages m ON m.id=d.message_id WHERE d.status="pending" AND d.next_try<=? ORDER BY m.created,d.target_id LIMIT 16',(now,)).fetchall()
   if not due:return 0
   with ThreadPoolExecutor(max_workers=4) as pool:
    futures={pool.submit(_deliver_bark,row):row for row in due}
@@ -272,8 +283,9 @@ class AMI:
 
 ASTLOG = Path('/var/log/asterisk/messages')
 
-def _confirm_sent(offset, timeout=6.0):
+def _confirm_sent(offset, device='quectel0', timeout=6.0):
     # confirm send via Asterisk messages log; the QuectelReport receipt never arrives
+    marker=('['+device+'] Successfully sent SMS message').encode()
     try:
         size=ASTLOG.stat().st_size
     except OSError:
@@ -285,7 +297,7 @@ def _confirm_sent(offset, timeout=6.0):
         try:
             with ASTLOG.open('rb') as f:
                 f.seek(offset)
-                if b'Successfully sent SMS message' in f.read():
+                if marker in f.read():
                     return True
         except OSError:
             return False
@@ -320,7 +332,8 @@ def watcher():
    if a:a.close()
 
 def send(value):
- number=value.get('number','').strip();body=value.get('body','');ident=value.get('id','')
+ number=value.get('number','').strip();body=value.get('body','');ident=value.get('id','');device=value.get('device') or 'quectel0'
+ if not isinstance(device,str) or not DEVICE.fullmatch(device):raise ValueError('模组不存在或已停用')
  if not re.fullmatch(r'\+?[0-9]{3,20}',number):raise ValueError('手机号格式不正确，请勿填写空格或分机号')
  if not isinstance(body,str) or not body.strip() or len(body)>500 or any(ord(x)<32 and x not in '\n\t' for x in body) or any(ord(x)>65535 for x in body):raise ValueError('短信内容需为 1–500 字，暂不支持表情符号或控制字符')
  if not re.fullmatch('[a-f0-9]{32}',ident):raise ValueError('请刷新页面后重试')
@@ -329,20 +342,20 @@ def send(value):
  with connect() as c:
   prior=c.execute('SELECT id,status FROM messages WHERE id=?',(ident,)).fetchone()
   if prior:return dict(prior)
-  c.execute('INSERT INTO messages(id,direction,number,body,created,status,detail) VALUES(?,?,?,?,?,?,?)',(ident,'out',number,body,time.time(),'sending','正在提交'))
+  c.execute('INSERT INTO messages(id,direction,number,body,created,status,detail,device) VALUES(?,?,?,?,?,?,?,?)',(ident,'out',number,body,time.time(),'sending','正在提交',device))
  a=None;sent=False
  try:
   try:logpos=ASTLOG.stat().st_size
   except OSError:logpos=None
   a=AMI();escaped=body.replace('\\','\\\\').replace('\n','\\n').replace('\r','\\r').replace('\t','\\t')
-  sent=True;a.write({'Action':'QuectelSendSMS','ActionID':ident,'Device':'quectel0','Number':number,'Message':escaped,'Report':'yes','Validity':str(VALIDITY_MINUTES),'Payload':ident})
+  sent=True;a.write({'Action':'QuectelSendSMS','ActionID':ident,'Device':device,'Number':number,'Message':escaped,'Report':'yes','Validity':str(VALIDITY_MINUTES),'Payload':ident})
   while True:
    reply=a.read()
    if reply.get('ActionID')==ident:break
   if reply.get('Response')=='Success':
    confirmed=False
    if logpos is not None:
-    try:confirmed=_confirm_sent(logpos)
+    try:confirmed=_confirm_sent(logpos,device)
     except Exception:confirmed=False
    if confirmed:
     status='submitted';detail='模组已确认发出，等待送达报告'
@@ -373,7 +386,9 @@ def agi():
   print('GET FULL VARIABLE ${'+name+'}',flush=True);reply=sys.stdin.readline().strip()
   m=re.match(r'200 result=1 \((.*)\)$',reply);return m[1] if m else ''
  body=base64.b64decode(get('SMS_BASE64'),validate=True).decode('utf-8',errors='replace');ts=get('SMS_TS')
- init();incoming(env.get('agi_callerid','unknown'),body,ts)
+ # the driver names the modem in QUECTELNAME, and uses it as the caller name of this hand-off channel
+ device=next((d for d in (get('QUECTELNAME'),env.get('agi_calleridname','')) if DEVICE.fullmatch(d)),'quectel0')
+ init();incoming(env.get('agi_callerid','unknown'),body,ts,device)
 if __name__=='__main__':
  os.umask(0o077)
  if len(sys.argv)>1 and sys.argv[1]=='agi':agi()

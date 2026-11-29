@@ -8,6 +8,8 @@ import PageHeader from '../components/PageHeader.vue'
 import ErrorState from '../components/ErrorState.vue'
 import ListSkeleton from '../components/ListSkeleton.vue'
 import EmptyState from '../components/EmptyState.vue'
+import ModemTag from '../components/ModemTag.vue'
+import ModemFilter from '../components/ModemFilter.vue'
 import { ArrowDownload24Regular, ChevronDown24Regular, ChevronRight24Regular } from '@vicons/fluent'
 import { Refresh } from '@element-plus/icons-vue'
 
@@ -17,6 +19,7 @@ const err = ref('')
 const loading = ref(true)
 const status = ref('all')
 const source = ref('all')
+const device = ref('')   // '' = every modem
 const offset = ref(0)
 const expanded = ref<Set<string>>(new Set())
 
@@ -34,7 +37,7 @@ async function load(keepOffset = false) {
   if (!keepOffset) offset.value = 0
   loading.value = true
   try {
-    const r = await apiGet(`/incidents?limit=${PAGE}&offset=${offset.value}&status=${status.value}&source=${source.value}`)
+    const r = await apiGet(`/incidents?limit=${PAGE}&offset=${offset.value}&status=${status.value}&source=${source.value}` + (device.value ? `&device=${device.value}` : ''))
     data.value = r; err.value = ''
   } catch (e: any) { err.value = e.message }
   finally { loading.value = false }
@@ -46,7 +49,7 @@ usePolling(() => load(true), 30000)
 const items = computed(() => data.value?.items || [])
 const total = computed(() => data.value?.total || 0)
 const counts = computed(() => data.value?.counts || {})
-const csvHref = computed(() => `/api/incidents.csv?status=${status.value}&source=${source.value}`)
+const csvHref = computed(() => `/api/incidents.csv?status=${status.value}&source=${source.value}` + (device.value ? `&device=${device.value}` : ''))
 const countChips = computed(() => [
   { key: 'observing', label: '待确认' }, { key: 'confirmed', label: '异常已确认' },
   { key: 'repairing', label: '等待修复' }, { key: 'waiting', label: '暂缓修复' },
@@ -100,6 +103,7 @@ onMounted(() => load())
   <div>
     <PageHeader title="事件日志" subtitle="异常检测、修复与恢复记录">
       <template #actions>
+        <ModemFilter v-model="device" :extra="data?.devices" @change="onFilter" />
         <el-select v-model="status" class="w-32" size="default" @change="onFilter">
           <el-option v-for="o in statusOptions" :key="o.value" :label="o.label" :value="o.value" />
         </el-select>
@@ -161,7 +165,7 @@ onMounted(() => load())
             </el-table-column>
             <el-table-column label="异常症状与原因" min-width="240">
               <template #default="{ row }">
-                <div class="text-sm text-gray-800 dark:text-gray-200 break-words line-clamp-2">{{ row.reason || row.reason_code || '异常' }}</div>
+                <div class="text-sm text-gray-800 dark:text-gray-200 break-words line-clamp-2"><ModemTag :device="row.device" :label="row.device_label" class="mr-1.5" />{{ row.reason || row.reason_code || '异常' }}</div>
               </template>
             </el-table-column>
             <el-table-column label="状态" width="130">
@@ -188,7 +192,7 @@ onMounted(() => load())
             <div class="px-4 py-3 flex items-start gap-3 cursor-pointer hover:bg-gray-50 dark:hover:bg-white/5" @click="toggle(it.id)">
               <el-icon class="text-gray-400 shrink-0 mt-0.5"><component :is="expanded.has(it.id) ? ChevronDown24Regular : ChevronRight24Regular" /></el-icon>
               <div class="flex-1 min-w-0">
-                <div class="text-sm font-medium text-gray-800 dark:text-gray-200 break-words">{{ it.reason || it.reason_code || '异常' }}</div>
+                <div class="text-sm font-medium text-gray-800 dark:text-gray-200 break-words"><ModemTag :device="it.device" :label="it.device_label" class="mr-1.5" />{{ it.reason || it.reason_code || '异常' }}</div>
                 <div class="text-xs text-gray-400 mt-0.5">{{ fmtDateTime(it.detected_at) }} · {{ sourceLabel(it.source) }}</div>
                 <div class="flex flex-wrap gap-x-3 gap-y-0.5 text-xs text-gray-500 dark:text-gray-400 mt-1.5">
                   <span>首次修复 {{ it.repair_started_at ? fmtTime(it.repair_started_at) : '未记录' }}</span>

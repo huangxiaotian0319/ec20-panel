@@ -8,6 +8,7 @@ import calls
 import esim
 import metrics
 import modem
+import modems
 import json
 import os
 import re
@@ -24,6 +25,10 @@ LOCK = threading.Lock()
 WAN_IFACE = os.environ.get('EC20_WAN_IFACE', 'pppoe-wan')
 # Loaded on top of whatever modules.conf already lists: CDR storage for the call log, DB_EXISTS for the blacklist.
 REQUIRED_MODULES = ('func_cdr.so', 'func_db.so', 'cdr_sqlite3_custom.so')
+# Used when quectel.conf does not exist yet; an existing [general] / [defaults] part is kept as it is.
+QUECTEL_HEADER = ('[general]\ninterval=30\nsmsdb=/var/lib/asterisk/db/smsdb\n[defaults]\ncontext=incoming-mobile\ngroup=0\nrxgain=0\ntxgain=0\n'
+                  'autodeletesms=yes\nresetquectel=yes\nu2diag=-1\nusecallingpres=yes\ncallingpres=allowed_passed_screen\ndisablesms=no\n'
+                  'language=en\ncallwaiting=auto\ninitstate=start\n')
 
 def atomic(path, value):
     tmp = path.with_suffix(path.suffix + '.tmp')
@@ -92,12 +97,47 @@ def watch_ipv6_transport():
 def load():
     return json.loads((DATA / 'panel-extensions.json').read_text())
 
+def line_of(extension, active=None, default=None):
+    """The modem an extension dials out through: its own choice while that modem is enabled, else the default modem."""
+    active = modems.ids() if active is None else active
+    default = (active[0] if active else 'quectel0') if default is None else default
+    return extension.get('line') if extension.get('line') in active else default
+
 def render(items):
     text = (DATA / 'panel-pjsip-base.conf').read_text()
+    active = modems.ids()
+    default = active[0] if active else 'quectel0'
     for e in items:
         n = e['number']
-        text += f'\n[{n}](lan-endpoint)\nauth=auth{n}\naors={n}\ncallerid={e["name"]} <{n}>\n[auth{n}]\ntype=auth\nauth_type=userpass\nusername={n}\npassword={e["password"]}\n[{n}]\ntype=aor\nmax_contacts=2\nremove_existing=yes\n'
+        line = line_of(e, active, default)
+        # extensions on another line than the default dial from their own context
+        context = '' if line == default else f'context=from-lan-{line}\n'
+        text += f'\n[{n}](lan-endpoint)\n{context}auth=auth{n}\naors={n}\ncallerid={e["name"]} <{n}>\n[auth{n}]\ntype=auth\nauth_type=userpass\nusername={n}\npassword={e["password"]}\n[{n}]\ntype=aor\nmax_contacts=2\nremove_existing=yes\n'
     return text
+
+def quectel_conf():
+    """quectel.conf: the existing general part and one section per enabled modem, on its stable device nodes."""
+    path = ROOT / 'quectel.conf'
+    header = QUECTEL_HEADER
+    if path.exists():
+        current = path.read_text()
+        first = re.search(r'(?m)^\[(?!general\]|defaults\])[^\]\n]+\]', current)
+        kept = current[:first.start()] if first else current
+        if '[defaults]' in kept:
+            header = kept if kept.endswith('\n') else kept + '\n'
+    return header + ''.join(f'[{m}]\ndata={modems.node(m, "data")}\naudio={modems.node(m, "audio")}\nexten=s\n' for m in modems.ids())
+
+def sync_quectel(reload=False):
+    """Write quectel.conf when the set of modems changed. Returns whether it was rewritten."""
+    path = ROOT / 'quectel.conf'
+    wanted = quectel_conf()
+    if path.exists() and path.read_text() == wanted:
+        return False
+    atomic(path, wanted)
+    if reload:
+        # devices that are unchanged keep running; new ones start, removed ones stop when they are idle
+        cli('quectel reload gracefully')
+    return True
 
 def loaded_modules():
     try:
@@ -118,20 +158,42 @@ def ensure_asterisk_config():
 
 def sync_incoming(items, reload=False):
     path = ROOT / 'extensions.conf'
-    targets = '&'.join('PJSIP/'+e['number'] for e in items)
-    action = 'Dial('+targets+',45)' if targets else 'Hangup()'
-    text = '[general]\nstatic=yes\nwriteprotect=yes\n[from-lan]\nexten => 600,1,Answer()\n same => n,Echo()\n same => n,Hangup()\n'
-    for e in items:
-        text += 'exten => '+e['number']+',1,Dial(PJSIP/'+e['number']+',30)\n same => n,Hangup()\n'
-    text += 'exten => _X.,1,Dial(Quectel/quectel0/${EXTEN},60)\n same => n,Hangup()\nexten => _+X.,1,Dial(Quectel/quectel0/${EXTEN},60)\n same => n,Hangup()\n'
-    text += '[incoming-mobile]\n'
+    listed = modems.enabled()
+    active = [m['id'] for m in listed]
+    default = active[0] if active else 'quectel0'
+    numbers = [e['number'] for e in items]
+
+    def ring(targets):
+        return 'Dial(' + '&'.join('PJSIP/' + n for n in targets) + ',45)' if targets else 'Hangup()'
+
+    def outbound(context, modem):
+        text = '[' + context + ']\nexten => 600,1,Answer()\n same => n,Echo()\n same => n,Hangup()\n'
+        for n in numbers:
+            text += 'exten => ' + n + ',1,Dial(PJSIP/' + n + ',30)\n same => n,Hangup()\n'
+        return text + ('exten => _X.,1,Dial(Quectel/' + modem + '/${EXTEN},60)\n same => n,Hangup()\n'
+                       'exten => _+X.,1,Dial(Quectel/' + modem + '/${EXTEN},60)\n same => n,Hangup()\n')
+
+    text = '[general]\nstatic=yes\nwriteprotect=yes\n' + outbound('from-lan', default)
+    # one more context per modem that some extension uses as its outgoing line
+    for modem in sorted({line_of(e, active, default) for e in items} - {default}):
+        text += outbound('from-lan-' + modem, modem)
+    # Calls from every modem arrive in this context; ${QUECTELNAME} tells which modem it is.
+    steps = []
     # The blacklist check is only written when DB_EXISTS is available; without it every call rings as before.
-    if 'func_db.so' in loaded_modules():
-        text += 'exten => s,1,GotoIf($[${DB_EXISTS('+calls.FAMILY+'/${CALLERID(num)})}]?blocked,1)\n same => n,'+action+'\n same => n,Hangup()\n'
+    blacklist = 'func_db.so' in loaded_modules()
+    if blacklist:
+        steps.append('GotoIf($[${DB_EXISTS(' + calls.FAMILY + '/${CALLERID(num)})}]?blocked,1)')
+    own = [m for m in listed if m['ring'] is not None]   # modems that ring only some of the extensions
+    for m in own:
+        steps.append('GotoIf($["${QUECTELNAME}" = "' + m['id'] + '"]?ring-' + m['id'] + ',s,1)')
+    steps += [ring(numbers), 'Hangup()']
+    text += '[incoming-mobile]\nexten => s,1,' + steps[0] + '\n' + ''.join(' same => n,' + step + '\n' for step in steps[1:])
+    if blacklist:
         text += 'exten => blocked,1,Set(CDR(userfield)=blocked)\n same => n,Hangup(21)\n'
-    else:
-        text += 'exten => s,1,'+action+'\n same => n,Hangup()\n'
     text += 'exten => sms,1,AGI(/opt/ec20-panel/sms.py,agi)\n same => n,Hangup()\nexten => report,1,Hangup()\nexten => ussd,1,Hangup()\n'
+    for m in own:
+        targets = [n for n in m['ring'] if n in numbers]
+        text += '[ring-' + m['id'] + ']\nexten => s,1,' + ring(targets) + ('\n same => n,Hangup()\n' if targets else '\n')
     atomic(path, text)
     if reload:
         cli('dialplan reload')
@@ -176,16 +238,54 @@ def initialize():
         atomic(ROOT / 'pjsip.before-panel.conf.bak', original)
         atomic(DATA / 'panel-extensions.json', json.dumps(items, ensure_ascii=False))
 
-def signal_sample():
-    device = panelapi.view_device()
-    sample = {'dbm': device['signal']['dbm'], 'registered': device['registered']}
-    if modem.available():
+def signal_samples():
+    """One signal sample per enabled modem; a modem that cannot be read is left out of this minute."""
+    samples = {}
+    for ident in modems.ids():
         try:
-            quality = modem.signal()
-            sample.update({k: quality[k] for k in ('rsrp', 'rsrq', 'sinr')})
+            device = panelapi.view_device(ident)
+        except Exception:
+            continue
+        sample = {'dbm': device['signal']['dbm'], 'registered': device['registered']}
+        if modem.available(ident):
+            try:
+                quality = modem.signal(ident)
+                sample.update({k: quality[k] for k in ('rsrp', 'rsrq', 'sinr')})
+            except Exception:
+                pass
+        samples[ident] = sample
+    return samples
+
+def sync_lines(reload=False):
+    """pjsip.conf again when it no longer matches the outgoing lines of the extensions (a modem was added, disabled or removed)."""
+    path = ROOT / 'pjsip.conf'
+    wanted = render(load())
+    if path.read_text() == wanted:
+        return False
+    atomic(path, wanted)
+    if reload:
+        cli('module reload res_pjsip.so')
+    return True
+
+def apply_modems(driver=True, restart=None):
+    """After the modem list changed: device nodes, quectel.conf, the dialplan and the lines of the extensions.
+    driver: let chan_quectel load or drop devices. restart: id of a modem whose ports changed."""
+    modems.sync()
+    changed = sync_quectel(reload=driver)
+    if restart and restart in modems.ids():
+        cli('quectel restart gracefully ' + restart)
+    sync_lines(reload=True)
+    sync_incoming(load(), reload=True)
+    return changed
+
+def watch_modems():
+    """Keeps the device nodes pointing at the right ports when modems are plugged in, pulled or re-enumerate."""
+    while True:
+        time.sleep(3)
+        try:
+            modems.sync()
         except Exception:
             pass
-    return sample
 
 def change_panel_password(value):
     current = value.get('current_password')
@@ -208,17 +308,21 @@ def change_panel_password(value):
 if __name__ == '__main__':
     os.umask(0o077)
     initialize()
+    modems.sync()
+    sync_quectel()
     ensure_asterisk_config()
     sync_ipv6_transport()
+    sync_lines()
     sms.start()
     sync_incoming(load())
     AUTH = json.loads((DATA / 'panel-auth.json').read_text())
-    panelapi.configure(cli=cli, load=load, persist=persist, lock=LOCK, auth=AUTH, change_password=change_panel_password, sms=sms, diagnostics=diagnostics, eventlog=eventlog, modem=modem, calls=calls, metrics=metrics, esim=esim)
+    panelapi.configure(cli=cli, load=load, persist=persist, lock=LOCK, auth=AUTH, change_password=change_panel_password, sms=sms, diagnostics=diagnostics, eventlog=eventlog, modem=modem, calls=calls, metrics=metrics, esim=esim, modems=modems, apply_modems=apply_modems)
     Path('/tmp/asterisk').mkdir(exist_ok=True)
     process = subprocess.Popen(['asterisk', '-f', '-vv'])
     threading.Thread(target=watch_ipv6_transport,daemon=True).start()
+    threading.Thread(target=watch_modems,daemon=True).start()
     calls.start()
-    metrics.start(signal_sample)
+    metrics.start(signal_samples)
     server = ThreadingHTTPServer(('127.0.0.1', 18081), panelapi.Handler)
     def stop(*_):
         process.terminate()

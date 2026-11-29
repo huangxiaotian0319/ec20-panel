@@ -4,7 +4,9 @@ chan_quectel owns the main AT port. Its command queue cannot be used for queries
 answer, and a reply it cannot frame (AT+QTEMP on the EC20) makes it time out and reconnect the
 modem. Quectel modems expose a second AT port (ttyUSB3 on the EC20/EC25); queries sent there
 never reach the driver. Only the commands in QUERIES can be sent, all of them reads.
+Every function takes the id of the modem; without one the default modem is meant.
 """
+import modems
 import os
 import re
 import select
@@ -13,8 +15,8 @@ import threading
 import time
 import tty
 
-PORT = os.environ.get('EC20_AT_PORT', '/dev/ttyUSB3')
-LOCK = threading.Lock()  # one user of the port at a time (queries here, lpac in esim.py)
+_locks = {}
+_guard = threading.Lock()
 FINAL = re.compile(r'\r\n(OK|ERROR|\+CM[ES] ERROR:[^\r\n]*)\r\n$')
 QUERIES = {
     'network': 'AT+QNWINFO',
@@ -33,24 +35,31 @@ QUERIES = {
 }
 BANDWIDTH_MHZ = {0: 1.4, 1: 3, 2: 5, 3: 10, 4: 15, 5: 20}
 SCAN_MODES = {0: '自动', 1: '仅 GSM', 2: '仅 WCDMA', 3: '仅 LTE'}
-_cache = None
-_cache_at = 0.0
+_cache = {}
 
 
 class ModemError(Exception):
     pass
 
 
-def available():
-    try:
-        return os.path.exists(PORT) and not os.path.isdir(PORT)
-    except OSError:
-        return False
+def port(device=None):
+    """Path of the modem's spare AT port, or None when it has none (not plugged in, or the model has no spare port)."""
+    return modems.side_port(device or modems.default_id())
 
 
-def exchange(command, timeout=3.0):
+def lock(device=None):
+    """One user of a modem's spare port at a time (queries here, lpac in esim.py)."""
+    with _guard:
+        return _locks.setdefault(device or modems.default_id(), threading.Lock())
+
+
+def available(device=None):
+    return port(device) is not None
+
+
+def exchange(command, timeout=3.0, device=None):
     """Send one line to the spare AT port and return the raw reply up to the final result code."""
-    fd = os.open(PORT, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+    fd = os.open(port(device), os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
     try:
         tty.setraw(fd)
         attrs = termios.tcgetattr(fd)
@@ -73,15 +82,16 @@ def exchange(command, timeout=3.0):
         os.close(fd)
 
 
-def at(name, timeout=3.0):
+def at(name, timeout=3.0, device=None):
     """Run one whitelisted query; returns its information lines (echo and final OK removed)."""
     command = QUERIES[name]
-    if not LOCK.acquire(timeout=5):
+    busy = lock(device)
+    if not busy.acquire(timeout=5):
         raise ModemError('备用 AT 口正被其他操作占用')
     try:
-        text = exchange(command, timeout)
+        text = exchange(command, timeout, device)
     finally:
-        LOCK.release()
+        busy.release()
     lines = [line.strip() for line in text.replace('\r', '\n').split('\n') if line.strip()]
     if lines and lines[0] == command:
         lines = lines[1:]
@@ -150,35 +160,36 @@ def parse_contexts(contexts, active):
     return result
 
 
-def signal():
+def signal(device=None):
     """One cheap query for the signal history sampler."""
-    return parse_quality(at('quality'))
+    return parse_quality(at('quality', device=device))
 
 
-def cellular(fresh=False):
+def cellular(fresh=False, device=None):
     """Everything the device page shows. Cached for 15 s; each failed query is reported, not fatal."""
-    global _cache, _cache_at
-    if not available():
-        return {'available': False, 'reason': '容器内没有备用 AT 口 ' + PORT + '（compose 未映射，或模组未接入）'}
-    if not fresh and _cache and time.time() - _cache_at < 15:
-        return _cache
+    device = device or modems.default_id()
+    if not available(device):
+        return {'available': False, 'device': device, 'reason': '面板访问不到这块模组的备用 AT 口（模组未插入、型号没有备用口，或没有在模组设置里选择）'}
+    cached = _cache.get(device)
+    if not fresh and cached and time.time() - cached['checked_at'] < 15:
+        return cached
     raw, errors = {}, []
     for name in QUERIES:
         try:
-            raw[name] = at(name)
+            raw[name] = at(name, device=device)
         except (OSError, ModemError) as error:
             raw[name] = []
             errors.append(name + ': ' + (str(error) or type(error).__name__))
     if len(errors) == len(QUERIES):
-        return {'available': False, 'reason': '备用 AT 口没有应答：' + errors[0].split(': ', 1)[1]}
+        return {'available': False, 'device': device, 'reason': '备用 AT 口没有应答：' + errors[0].split(': ', 1)[1]}
     first = lambda name: _args(raw[name][0]) if raw[name] else []
     operator, ims, slot, temperature = first('operator'), first('ims'), first('sim_slot'), first('temperature')
     cell = parse_cell(raw['cell'])
     temps = [t for t in (_num(v) for v in temperature) if t is not None]
     scan = _num(first('scan_mode')[1]) if len(first('scan_mode')) > 1 else None
     iccid = first('iccid')[0].rstrip('F') if first('iccid') else None
-    _cache = {
-        'available': True, 'checked_at': time.time(), 'port': PORT,
+    result = {
+        'available': True, 'device': device, 'checked_at': time.time(), 'port': port(device),
         'network': parse_network(raw['network']),
         'operator': {'name': operator[0], 'short': operator[1]} if len(operator) > 1 else None,
         'cell': cell,
@@ -191,5 +202,5 @@ def cellular(fresh=False):
         'firmware': raw['firmware'][0] if raw['firmware'] else None,
         'errors': errors,
     }
-    _cache_at = time.time()
-    return _cache
+    _cache[device] = result
+    return result

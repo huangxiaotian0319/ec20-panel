@@ -111,6 +111,16 @@ try {
   }
   await shot('device')
 
+  await visit('/modems')
+  const modems = await api('/modems')
+  const configured = modems.body?.modems || []
+  const labelled = await page.evaluate((labels) => labels.every((l) => document.body.innerText.includes(l)), configured.map((m) => m.label))
+  note(modems.status === 200 && configured.length > 0 && labelled, `modems page lists all ${configured.length} configured modems`)
+  for (const m of configured) console.log(`     ${m.id} usb=${m.usb} enabled=${m.enabled} default=${m.default} present=${m.present} ready=${m.live?.ready} problem=${m.problem ? 'yes' : 'no'}`)
+  note(configured.filter((m) => m.enabled && m.plugged).every((m) => m.present && !m.problem), 'every plugged-in modem is reachable through its device nodes')
+  console.log(`     plugged in but not configured: ${(modems.body?.detected || []).length}`)
+  await shot('modems')
+
   await visit('/extensions')
   const extensions = await api('/extensions')
   const list = extensions.body?.extensions || []

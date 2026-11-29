@@ -8,7 +8,7 @@ set -eu
 BASE=${EC20_BASE:-/opt/asterisk-ec20-lan}
 STAGE=${1:?usage: install.sh <staging dir> [--prepare-only]}
 MODE=${2:-}
-FILES='server.py panelapi.py sms.py diagnostics.py eventlog.py calls.py modem.py metrics.py esim.py'
+FILES='server.py panelapi.py sms.py diagnostics.py eventlog.py calls.py modem.py modems.py metrics.py esim.py'
 say() { printf '%s\n' "$*"; }
 die() { say "ABORT: $*"; exit 1; }
 
@@ -23,9 +23,9 @@ done
 for f in $FILES; do [ -f "$STAGE/backend/$f" ] || die "missing backend/$f"; done
 if [ "$MODE" != '--prepare-only' ]; then
   docker compose version >/dev/null 2>&1 || die 'docker with the compose plugin is required'
-  for dev in "${EC20_AUDIO_TTY:-/dev/ttyUSB1}" "${EC20_DATA_TTY:-/dev/ttyUSB2}" "${EC20_SIDE_TTY:-/dev/ttyUSB3}"; do
-    [ -c "$dev" ] || die "serial port $dev not found; plug in the modem or correct EC20_*_TTY in .env"
-  done
+  # Modems are found by the panel itself (USB vendor and product id); nothing has to be configured for them.
+  ls /sys/bus/usb-serial/devices/ttyUSB* >/dev/null 2>&1 \
+    || say 'NOTE: no USB serial port found. Plug in the modem (kmod-usb-serial-option); the panel picks it up by itself.'
 fi
 
 umask 077
@@ -80,7 +80,8 @@ if [ "${EC20_KEEP_CELLULAR_DATA:-}" != 1 ]; then
   if ! uci -q get firewall.ec20_block >/dev/null; then
     uci set firewall.ec20_block=zone
     uci set firewall.ec20_block.name=ec20_block
-    uci set firewall.ec20_block.device=wwan0
+    # wwan+ = wwan0, wwan1, ...: every modem brings its own interface
+    uci set firewall.ec20_block.device=wwan+
     uci set firewall.ec20_block.input=REJECT
     uci set firewall.ec20_block.output=REJECT
     uci set firewall.ec20_block.forward=REJECT
@@ -88,8 +89,10 @@ if [ "${EC20_KEEP_CELLULAR_DATA:-}" != 1 ]; then
     /etc/init.d/firewall reload >/dev/null 2>&1 || :
   fi
   cp "$STAGE/watchdog/99-ec20-no-internet" /etc/hotplug.d/net/99-ec20-no-internet
-  [ ! -e /sys/class/net/wwan0 ] || ip link set dev wwan0 down
-  say 'cellular Internet access of the modem is blocked (firewall zone ec20_block, wwan0 kept down)'
+  for net in /sys/class/net/wwan*; do
+    [ ! -e "$net" ] || ip link set dev "${net##*/}" down
+  done
+  say 'cellular Internet access of the modems is blocked (firewall zone ec20_block, wwan interfaces kept down)'
 fi
 
 docker compose -f "$BASE/compose.yaml" up -d --no-build

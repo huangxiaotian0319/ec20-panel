@@ -2,6 +2,7 @@
 import { computed, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { useDiagnosticsStore } from '../stores/diagnostics'
+import { useModemsStore } from '../stores/modems'
 import { usePolling } from '../composables/usePolling'
 import { apiGet } from '../services/api'
 import { deriveFeatures } from '../utils/features'
@@ -22,6 +23,7 @@ import {
 import { Refresh } from '@element-plus/icons-vue'
 
 const diag = useDiagnosticsStore()
+const modems = useModemsStore()
 const router = useRouter()
 const d = computed(() => diag.data)
 
@@ -37,13 +39,13 @@ async function loadExt() {
   try { ext.value = await apiGet('/extensions'); extErr.value = '' } catch (e: any) { extErr.value = e.message }
 }
 async function loadSms() {
-  try { sms.value = await apiGet('/sms/threads?limit=5'); smsErr.value = '' } catch (e: any) { smsErr.value = e.message }
+  try { sms.value = await apiGet(modems.scoped('/sms/threads?limit=5')); smsErr.value = '' } catch (e: any) { smsErr.value = e.message }
 }
 async function loadAvail() {
-  try { avail.value = await apiGet('/availability?days=14'); availErr.value = '' } catch (e: any) { availErr.value = e.message }
+  try { avail.value = await apiGet(modems.scoped('/availability?days=14')); availErr.value = '' } catch (e: any) { availErr.value = e.message }
 }
 async function loadInc() {
-  try { inc.value = await apiGet('/incidents?limit=5'); incErr.value = '' } catch (e: any) { incErr.value = e.message }
+  try { inc.value = await apiGet(modems.scoped('/incidents?limit=5')); incErr.value = '' } catch (e: any) { incErr.value = e.message }
 }
 async function loadSys() {
   try { sys.value = await apiGet('/system') } catch { /* sip card shows dashes */ }
@@ -105,7 +107,7 @@ const threads = computed(() => (sms.value?.threads || []).slice(0, 5))
 
 <template>
   <div>
-    <PageHeader title="仪表盘" subtitle="EC20 电话与短信网关实时状态">
+    <PageHeader title="仪表盘" :subtitle="modems.multiple ? `${modems.current?.label || ''} · 电话与短信网关实时状态` : 'EC20 电话与短信网关实时状态'">
       <template #actions>
         <el-button @click="diag.refresh()" :loading="diag.loading"><el-icon class="mr-1"><Refresh /></el-icon>刷新</el-button>
       </template>
@@ -115,6 +117,17 @@ const threads = computed(() => (sms.value?.threads || []).slice(0, 5))
     <ListSkeleton v-if="loading && !d" />
 
     <template v-else>
+      <!-- 多模组：每块模组一张小卡，点一下切换下面显示的模组 -->
+      <div v-if="modems.list.length > 1" class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3 mb-4" data-testid="modem-strip">
+        <button v-for="m in modems.list" :key="m.id" type="button" class="modem-chip ui-card p-3 text-left flex items-center gap-3 transition-shadow" :class="[m.id === modems.currentId ? 'ring-2 ring-primary-500/50' : '', m.enabled ? 'cursor-pointer hover:shadow-md' : 'opacity-60 cursor-default']" :disabled="!m.enabled" :aria-pressed="m.id === modems.currentId" @click="modems.select(m.id)">
+          <StatusLight :tone="!m.enabled ? 'off' : m.live?.ready ? 'ok' : m.live?.registered ? 'warn' : 'bad'" />
+          <div class="min-w-0 flex-1">
+            <div class="flex items-center gap-1.5"><span class="text-sm font-semibold text-gray-900 dark:text-white truncate">{{ m.label }}</span><el-tag v-if="m.default" size="small" effect="plain">默认</el-tag></div>
+            <div class="text-xs text-gray-500 dark:text-gray-400 truncate">{{ !m.enabled ? '已停用' : m.problem ? m.problem : m.live ? `${providerLabel(m.live.provider)} · ${modemStateLabel(m.live.state)}` : '状态读取中' }}</div>
+          </div>
+          <SignalBars v-if="m.enabled && m.live" :level="m.live.signal.level" />
+        </button>
+      </div>
       <div class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4 mb-4">
         <!-- EC20 hero -->
         <div class="ui-card p-5">
@@ -222,7 +235,7 @@ const threads = computed(() => (sms.value?.threads || []).slice(0, 5))
           <div v-if="smsErr" class="text-xs text-red-500 mb-2">{{ smsErr }}</div>
           <EmptyState v-if="!threads.length && !smsErr" title="暂无短信" subtitle="收到的短信会显示在这里" />
           <div v-else class="divide-y divide-gray-100 dark:divide-white/5">
-            <div v-for="t in threads" :key="t.number" class="py-2.5 flex items-center gap-3 cursor-pointer hover:bg-gray-50 dark:hover:bg-white/5 -mx-2 px-2 rounded-lg" @click="router.push('/sms?number=' + encodeURIComponent(t.number))">
+            <div v-for="t in threads" :key="t.device + t.number" class="py-2.5 flex items-center gap-3 cursor-pointer hover:bg-gray-50 dark:hover:bg-white/5 -mx-2 px-2 rounded-lg" @click="router.push('/sms?number=' + encodeURIComponent(t.number) + (t.device ? '&device=' + t.device : ''))">
               <div class="w-9 h-9 rounded-xl bg-primary-500/10 flex items-center justify-center text-primary-600 dark:text-primary-300 text-xs font-bold shrink-0">{{ t.number.slice(-4) }}</div>
               <div class="flex-1 min-w-0">
                 <div class="flex items-center gap-2">

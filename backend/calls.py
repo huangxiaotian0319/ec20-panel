@@ -143,9 +143,11 @@ def _groups(c, before=None, since=None, chunk=200):
         before = ids[-1]['last']
 
 
-def query(limit=30, before=None, kind='all', now=None):
+def query(limit=30, before=None, kind='all', now=None, device=None):
+    """Calls, newest first. device limits the list (and the missed counter) to one modem."""
     if not 1 <= limit <= 200 or kind not in ('all', 'missed', 'in', 'out'):
         raise ValueError('请求参数不正确')
+    mine = (lambda i: i['device'] == device) if device else (lambda i: True)
     result = {'enabled': enabled(), 'items': [], 'has_more': False, 'missed_week': 0, 'total': 0, 'settings': settings()}
     if not result['enabled']:
         return result
@@ -154,13 +156,18 @@ def query(limit=30, before=None, kind='all', now=None):
     with connect() as c:
         for legs in _groups(c, before):
             item = summarize(legs)
-            if wanted(item):
+            if wanted(item) and mine(item):
                 if len(result['items']) == limit:
                     result['has_more'] = True
                     break
                 result['items'].append(item)
-        result['missed_week'] = sum(summarize(legs)['status'] == 'missed' for legs in _groups(c, since=now - 7 * 86400))
-        result['total'] = c.execute('SELECT count(DISTINCT linkedid) FROM cdr WHERE ' + MOBILE).fetchone()[0]
+        week = [summarize(legs) for legs in _groups(c, since=now - 7 * 86400)]
+        result['missed_week'] = sum(i['status'] == 'missed' and mine(i) for i in week)
+        if device:
+            like = 'Quectel/' + device + '-%'
+            result['total'] = c.execute('SELECT count(DISTINCT linkedid) FROM cdr WHERE ' + MOBILE + ' AND (channel LIKE ? OR dstchannel LIKE ?)', (like, like)).fetchone()[0]
+        else:
+            result['total'] = c.execute('SELECT count(DISTINCT linkedid) FROM cdr WHERE ' + MOBILE).fetchone()[0]
     return result
 
 
@@ -238,11 +245,21 @@ def notify(title, body):
     threading.Thread(target=send, daemon=True).start()
 
 
+def _line(device):
+    """' · 模组 2' when the gateway has more than one modem, so a notification tells which SIM was called."""
+    try:
+        import modems
+        return ' · ' + modems.label(device) if device and modems.multiple() else ''
+    except Exception:
+        return ''
+
+
 def handle_event(event):
     """AMI event hook: a new modem channel in Ring state is an incoming call."""
     if event.get('Event') == 'Newchannel' and event.get('Channel', '').startswith('Quectel/') and event.get('ChannelState') == '4':
         if settings()['notify_incoming']:
-            notify('来电 · ' + (event.get('CallerIDNum') or '未知号码'), 'SIM 卡号码正在被呼叫，分机开始振铃。')
+            device = re.match(r'Quectel/(.+)-[^-]+$', event['Channel'])
+            notify('来电 · ' + (event.get('CallerIDNum') or '未知号码') + _line(device and device[1]), 'SIM 卡号码正在被呼叫，分机开始振铃。')
         return True
     return False
 
@@ -279,7 +296,7 @@ def process_new(top_ready=None):
         for call in calls:
             if call['status'] == 'missed':
                 when = time.strftime('%m-%d %H:%M', time.localtime(call['started'] + _tz_shift()))
-                notify('未接来电 · ' + (call['number'] or '未知号码'), '来电时间 ' + when + '，响铃 ' + str(call['ring']) + ' 秒，无人接听。')
+                notify('未接来电 · ' + (call['number'] or '未知号码') + _line(call['device']), '来电时间 ' + when + '，响铃 ' + str(call['ring']) + ' 秒，无人接听。')
     return len(calls)
 
 

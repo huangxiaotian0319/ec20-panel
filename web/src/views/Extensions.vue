@@ -24,6 +24,10 @@ async function load() {
 usePolling(load, 15000)
 const items = computed(() => ext.value?.extensions || [])
 const calls = computed(() => ext.value?.calls || [])
+// outgoing lines = the modems in service; with one modem there is nothing to choose
+const lines = computed<{ id: string; label: string; default: boolean }[]>(() => ext.value?.lines || [])
+const multiLine = computed(() => lines.value.length > 1)
+const defaultLine = computed(() => lines.value.find(l => l.default)?.label || '')
 const sip = computed(() => ext.value?.sip || {})
 const sysSip = ref<any>(null)
 apiGet('/system').then(r => { sysSip.value = r?.sip }).catch(() => {})
@@ -39,11 +43,13 @@ function callDur(c: any) {
 
 const dlg = ref(false)
 const editing = ref<any>(null)
-const form = ref({ number: '', name: '', password: '' })
+// line: FOLLOW = use the default modem, else the id of the modem this extension always dials out through
+const FOLLOW = 'default'
+const form = ref({ number: '', name: '', password: '', line: FOLLOW })
 const formErr = ref('')
 const saving = ref(false)
-function openNew() { editing.value = null; form.value = { number: '', name: '', password: '' }; formErr.value = ''; dlg.value = true }
-function openEdit(e: any) { editing.value = e; form.value = { number: e.number, name: e.name, password: '' }; formErr.value = ''; dlg.value = true }
+function openNew() { editing.value = null; form.value = { number: '', name: '', password: '', line: FOLLOW }; formErr.value = ''; dlg.value = true }
+function openEdit(e: any) { editing.value = e; form.value = { number: e.number, name: e.name, password: '', line: e.line_chosen ? e.line : FOLLOW }; formErr.value = ''; dlg.value = true }
 async function save() {
   const verr = validateExtension({ number: form.value.number, name: form.value.name, password: form.value.password })
   if (verr) { formErr.value = verr; return }
@@ -51,7 +57,9 @@ async function save() {
   saving.value = true
   const isNew = !editing.value
   try {
-    const r = await apiPost('/extensions/save', { number: form.value.number.trim(), name: form.value.name.trim(), password: form.value.password || '' })
+    const body: Record<string, unknown> = { number: form.value.number.trim(), name: form.value.name.trim(), password: form.value.password || '' }
+    if (multiLine.value) body.line = form.value.line === FOLLOW ? null : form.value.line   // not sent with one modem: a stored choice is kept
+    const r = await apiPost('/extensions/save', body)
     ElMessage.success('已保存')
     dlg.value = false
     await load()
@@ -98,7 +106,8 @@ const secretRows = computed(() => {
     <template v-else>
       <div class="ui-panel-muted p-3 mb-4 flex items-start gap-2 text-sm text-gray-600 dark:text-gray-300">
         <el-icon class="text-primary-500 mt-0.5 shrink-0"><Info24Regular /></el-icon>
-        <span>来电会同时呼叫所有已配置分机；分机可拨手机号、固话和客服短号；已配置分机号码走内线。先拨 600 检查当前网络的音频，实际通话和双向声音仍需测试。</span>
+        <span v-if="multiLine">每块模组的来电呼叫哪些分机，在“模组”页设置；分机拨外线时走自己的外呼线路，没有单独选择的走默认模组（{{ defaultLine }}）。已配置分机号码走内线。先拨 600 检查当前网络的音频，实际通话和双向声音仍需测试。</span>
+        <span v-else>来电会同时呼叫所有已配置分机；分机可拨手机号、固话和客服短号；已配置分机号码走内线。先拨 600 检查当前网络的音频，实际通话和双向声音仍需测试。</span>
       </div>
 
       <div class="ui-card overflow-hidden">
@@ -117,6 +126,9 @@ const secretRows = computed(() => {
                 <div v-if="row.contacts?.length" class="text-xs text-gray-400 mt-0.5">{{ row.contacts[0].address }}<span v-if="row.contacts[0].rtt_ms != null"> · {{ row.contacts[0].rtt_ms }}ms</span></div>
               </template>
             </el-table-column>
+            <el-table-column v-if="multiLine" label="外呼线路" min-width="120">
+              <template #default="{ row }"><span class="text-sm">{{ row.line_label }}</span><span v-if="!row.line_chosen" class="text-xs text-gray-400">（默认）</span></template>
+            </el-table-column>
             <el-table-column label="操作" width="280" fixed="right">
               <template #default="{ row }">
                 <el-button text type="primary" size="small" @click="openSecret(row)"><el-icon class="mr-1"><Key24Regular /></el-icon>连接参数</el-button>
@@ -132,7 +144,7 @@ const secretRows = computed(() => {
                 <div class="flex items-center gap-2 min-w-0"><span class="font-mono font-bold">{{ row.number }}</span><span class="text-sm text-gray-700 dark:text-gray-200 truncate">{{ row.name }}</span></div>
                 <StatusLight :tone="row.online ? 'ok' : 'off'" size="sm" />
               </div>
-              <div class="text-xs text-gray-500 dark:text-gray-400 mb-2">{{ row.state_label }}<span v-if="row.contacts?.length"> · {{ row.contacts[0].address }}</span></div>
+              <div class="text-xs text-gray-500 dark:text-gray-400 mb-2">{{ row.state_label }}<span v-if="row.contacts?.length"> · {{ row.contacts[0].address }}</span><span v-if="multiLine"> · 外呼 {{ row.line_label }}{{ row.line_chosen ? '' : '（默认）' }}</span></div>
               <div class="flex gap-2">
                 <el-button text type="primary" size="small" @click="openSecret(row)"><el-icon class="mr-1"><Key24Regular /></el-icon>连接参数</el-button>
                 <el-button text size="small" @click="openEdit(row)"><el-icon class="mr-1"><Edit24Regular /></el-icon>编辑</el-button>
@@ -151,7 +163,7 @@ const secretRows = computed(() => {
             <div v-for="c in calls" :key="c.channel" class="ui-panel-muted p-3 flex items-center gap-3">
               <el-icon class="text-primary-500 text-lg"><component :is="c.kind === 'mobile' ? Phone24Regular : Person24Regular" /></el-icon>
               <div class="flex-1 min-w-0">
-                <div class="text-sm font-semibold text-gray-800 dark:text-gray-200">{{ c.kind === 'mobile' ? 'EC20 移动通话' : `分机 ${c.extension || '—'}` }} <span class="text-xs font-normal text-gray-400">{{ callStateLabel(c.state) || c.state_label }}</span></div>
+                <div class="text-sm font-semibold text-gray-800 dark:text-gray-200">{{ c.kind === 'mobile' ? (multiLine && c.device_label ? `移动通话 · ${c.device_label}` : 'EC20 移动通话') : `分机 ${c.extension || '—'}` }} <span class="text-xs font-normal text-gray-400">{{ callStateLabel(c.state) || c.state_label }}</span></div>
                 <div class="text-xs text-gray-500 dark:text-gray-400 truncate">{{ c.kind === 'mobile' ? `对方号码 ${c.caller_id || '未知'}` : `主叫 ${c.caller_id || '—'}` + (c.exten && c.exten !== 's' ? ` · 拨打 ${c.exten}` : '') }}</div>
               </div>
               <div class="text-sm font-mono text-gray-600 dark:text-gray-300">{{ callDur(c) }}</div>
@@ -167,6 +179,13 @@ const secretRows = computed(() => {
         <el-form-item label="分机号"><el-input v-model="form.number" :disabled="!!editing" maxlength="6" placeholder="4–6 位数字" /></el-form-item>
         <el-form-item label="名称"><el-input v-model="form.name" maxlength="40" placeholder="如：客厅话机" /></el-form-item>
         <el-form-item label="密码"><el-input v-model="form.password" type="password" show-password maxlength="80" :placeholder="editing ? '留空保持原密码' : '留空自动生成'" /></el-form-item>
+        <el-form-item v-if="multiLine" label="外呼线路">
+          <el-select v-model="form.line" class="w-full" aria-label="外呼线路" data-testid="ext-line">
+            <el-option :label="`跟随默认模组（${defaultLine}）`" :value="FOLLOW" />
+            <el-option v-for="l in lines" :key="l.id" :label="l.label" :value="l.id" />
+          </el-select>
+          <div class="text-xs text-gray-400 mt-1 leading-snug">这台分机拨手机号、固话时使用的 SIM 卡。</div>
+        </el-form-item>
         <div v-if="formErr" class="text-sm text-red-500 -mt-2 mb-2 pl-[80px]">{{ formErr }}</div>
       </el-form>
       <template #footer>

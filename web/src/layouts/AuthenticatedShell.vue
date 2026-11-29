@@ -3,12 +3,14 @@ import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
 import { useAuthStore } from '../stores/auth'
 import { useDiagnosticsStore } from '../stores/diagnostics'
+import { useModemsStore } from '../stores/modems'
 import { usePolling } from '../composables/usePolling'
 import SwitchDark from '../components/SwitchDark.vue'
+import ListSkeleton from '../components/ListSkeleton.vue'
 import {
   Board24Regular, Phone24Regular, People24Regular, Mail24Regular,
   DocumentText24Regular, Settings24Regular, SignOut24Regular,
-  Navigation24Regular, Person24Regular, Call24Regular, Sim24Regular
+  Navigation24Regular, Person24Regular, Call24Regular, Sim24Regular, CellularData124Regular
 } from '@vicons/fluent'
 import { Expand, Fold } from '@element-plus/icons-vue'
 
@@ -18,7 +20,16 @@ const router = useRouter()
 const route = useRoute()
 const auth = useAuthStore()
 const diag = useDiagnosticsStore()
-usePolling(() => diag.refresh(), () => (diag.data?.repair?.state === 'running' ? 3000 : 10000))
+const modems = useModemsStore()
+// The modem list comes first: every page asks about "the current modem", so it has to be known before they load.
+usePolling(async () => {
+  if (!modems.loaded && !modems.error) await modems.refresh()
+  await diag.refresh()
+}, () => (diag.data?.repair?.state === 'running' ? 3000 : 10000))
+usePolling(() => modems.refresh(), 15000)
+// Another modem picked (or the current one taken out of service): everything on screen is about the old one.
+watch(() => modems.currentId, (id, old) => { if (modems.loaded && old && id !== old) void diag.reset() })
+const current = computed({ get: () => modems.currentId, set: (id: string) => modems.select(id) })
 
 const collapsed = ref(localStorage.getItem('sidebar_collapsed') === '1')
 const isMobile = ref(false)
@@ -27,6 +38,7 @@ const drawerOpen = ref(false)
 const menuItems = [
   { index: '/', label: '仪表盘', icon: Board24Regular },
   { index: '/device', label: '设备', icon: Phone24Regular },
+  { index: '/modems', label: '模组', icon: CellularData124Regular },
   { index: '/extensions', label: '分机', icon: People24Regular },
   { index: '/sms', label: '短信', icon: Mail24Regular },
   { index: '/calls', label: '通话记录', icon: Call24Regular },
@@ -135,7 +147,10 @@ const pill = computed(() => diag.statusPill)
       <el-header class="h-14 px-4 sm:px-5 flex items-center justify-between ui-glass border-b border-gray-100 dark:border-white/5 sticky top-0 z-10">
         <div class="flex items-center gap-2 min-w-0">
           <el-button text @click="navToggle" class="!px-2"><el-icon><Fold v-if="!isMobile && !collapsed" /><Expand v-else /><Navigation24Regular v-if="isMobile" class="hidden" /></el-icon></el-button>
-          <span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold border" :class="pillToneClass[pill.tone]">
+          <el-select v-if="modems.multiple" v-model="current" size="small" class="modem-switch" aria-label="当前模组" data-testid="modem-switch" :teleported="false">
+            <el-option v-for="m in modems.enabled" :key="m.id" :label="m.label" :value="m.id" />
+          </el-select>
+          <span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold border whitespace-nowrap" :class="pillToneClass[pill.tone]">
             <span class="w-1.5 h-1.5 rounded-full" :class="pillDotClass[pill.tone]"></span>{{ pill.text }}
           </span>
         </div>
@@ -146,7 +161,8 @@ const pill = computed(() => diag.statusPill)
       </el-header>
       <el-main class="p-4 sm:p-6 overflow-auto bg-gray-50/50 dark:bg-transparent">
         <div class="main-inner mx-auto w-full">
-          <router-view />
+          <router-view v-if="modems.loaded || modems.error" :key="route.meta.perModem ? modems.currentId : 'all'" />
+          <ListSkeleton v-else />
         </div>
       </el-main>
     </el-container>
@@ -168,5 +184,6 @@ const pill = computed(() => diag.statusPill)
 :global(html.dark .sidebar-shell .sidebar-menu .el-menu-item.is-active) { background: rgba(91,91,214,0.18); color: #a5a6f6; }
 :deep(.mobile-drawer .el-drawer__body) { padding: 0 !important; }
 .main-inner { max-width: 100%; }
+.modem-switch { width: 7.5rem; }
 @media (min-width: 768px) { .main-inner { max-width: clamp(0px, calc(100vw - 260px - 48px), 88rem); } }
 </style>

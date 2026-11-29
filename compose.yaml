@@ -14,17 +14,17 @@ services:
       EC20_LAN_HOST: ${EC20_LAN_HOST:-}
       EC20_WAN_IFACE: ${EC20_WAN_IFACE:-pppoe-wan}
       EC20_TLS_SELF_SIGNED: ${EC20_TLS_SELF_SIGNED:-}
-      EC20_AT_PORT: /dev/ttyUSB3
     tmpfs:
       - /var/lock:rw,nosuid,nodev,noexec,size=1m
-    devices:
-      # audio and AT port used by chan_quectel, then the spare AT port for read-only queries and eSIM
-      - ${EC20_AUDIO_TTY:-/dev/ttyUSB1}:/dev/ttyUSB1
-      - ${EC20_DATA_TTY:-/dev/ttyUSB2}:/dev/ttyUSB2
-      - ${EC20_SIDE_TTY:-/dev/ttyUSB3}:/dev/ttyUSB3
     dns: ['${EC20_DNS:-223.5.5.5}']
     restart: unless-stopped
+    # Modems are recognised by the USB port they are plugged into, and reached through device nodes the
+    # backend keeps under /dev/ec20 (they follow a modem when its ttyUSB numbers change, and new modems
+    # need no restart). For that the container may create device nodes (MKNOD); the device rule limits
+    # what it can open to USB serial ports (character devices with major number 188) and nothing else.
     cap_drop: [ALL]
+    cap_add: [MKNOD]
+    device_cgroup_rules: ['c 188:* rwm']
     security_opt: [no-new-privileges:true]
     volumes:
       - ./config:/etc/asterisk

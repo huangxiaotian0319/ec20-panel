@@ -4,16 +4,18 @@ import { apiGet } from '../services/api'
 import { maskMiddle, fmtTime } from '../utils/format'
 import { copyText } from '../utils/clipboard'
 import { cellStateLabel, rsrpLevel, sinrLevel } from '../utils/labels'
+import { useModemsStore } from '../stores/modems'
 import StatusLight from './StatusLight.vue'
 import { Eye24Regular, EyeOff24Regular, Copy24Regular } from '@vicons/fluent'
 
+const modems = useModemsStore()
 const data = ref<any>(null)
 const err = ref('')
 const loading = ref(true)
 const showIccid = ref(false)
 async function load(fresh = false) {
   loading.value = true
-  try { data.value = await apiGet('/cellular' + (fresh ? '?fresh=1' : '')); err.value = '' } catch (e: any) { err.value = e.message } finally { loading.value = false }
+  try { data.value = await apiGet(modems.scoped('/cellular' + (fresh ? '?fresh=1' : ''))); err.value = '' } catch (e: any) { err.value = e.message } finally { loading.value = false }
 }
 onMounted(() => load())
 defineExpose({ load })
@@ -53,7 +55,7 @@ const rows = computed(() => {
     <div v-else-if="data && !data.available" class="ui-panel-muted p-6 text-sm text-gray-500 dark:text-gray-400">
       <div class="font-semibold text-gray-700 dark:text-gray-200 mb-1">蜂窝详情不可用</div>
       <div>{{ data.reason }}</div>
-      <div class="mt-2 text-xs">这些信息通过模组的第二个 AT 口读取，不经过电话通道。在 compose.yaml 里把备用 AT 口映射进容器后可用。</div>
+      <div class="mt-2 text-xs">这些信息通过模组的第二个 AT 口读取，不经过电话通道。备用 AT 口在“模组”页里选择；有的型号没有这个口。</div>
     </div>
     <template v-else-if="data">
       <div class="grid grid-cols-2 lg:grid-cols-4 gap-3 mb-5">

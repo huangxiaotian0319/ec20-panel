@@ -18,7 +18,7 @@ import time
 from http.server import BaseHTTPRequestHandler
 from urllib.parse import parse_qs, urlsplit
 
-VERSION = '2.2.0'
+VERSION = '2.3.0'
 DEV = os.environ.get('EC20_PANEL_DEV') == '1'
 SIP = {
     'public_host': os.environ.get('EC20_PUBLIC_HOST', ''),
@@ -27,7 +27,7 @@ SIP = {
 }
 TZ_OFFSET = 8 * 3600  # Day boundaries follow Beijing time, like the CSV export.
 RAW_COMMANDS = {
-    'device': 'quectel show device state quectel0',
+    'device': 'quectel show device state {device}',
     'devices': 'quectel show devices',
     'endpoints': 'pjsip show endpoints',
     'contacts': 'pjsip show contacts',
@@ -37,12 +37,12 @@ ENDPOINT_STATES = {'Unavailable': '离线', 'Not in use': '在线 · 空闲', 'I
                    'Ring in use': '通话中 · 振铃', 'On Hold': '保持中', 'Invalid': '未知', 'Unknown': '未知'}
 CHANNEL_STATES = {'Down': '空闲', 'Rsrvd': '已预留', 'OffHook': '摘机', 'Dialing': '拨号中', 'Ring': '呼叫中', 'Ringing': '振铃中',
                   'Up': '通话中', 'Busy': '忙线', 'Dialing Offhook': '拨号中', 'Pre-ring': '即将振铃'}
-MESSAGE_KEYS = ('id', 'direction', 'number', 'body', 'created', 'status', 'detail', 'bark_status')
+MESSAGE_KEYS = ('id', 'direction', 'number', 'body', 'created', 'status', 'detail', 'bark_status', 'device')
 
 
 class _Context:
     cli = load = persist = lock = auth = change_password = sms = diagnostics = eventlog = None
-    modem = calls = metrics = esim = None
+    modem = calls = metrics = esim = modems = apply_modems = None
 
 
 CTX = _Context()
@@ -297,9 +297,10 @@ def parse_channels(text):
         head, tail = parts[:6], parts[-7:]
         name = head[0]
         extension = re.match(r'PJSIP/(\d+)-', name)
+        modem = re.match(r'Quectel/(.+)-[^-]+$', name)
         calls.append({
             'channel': name, 'kind': 'sip' if name.startswith('PJSIP/') else 'mobile' if name.startswith('Quectel/') else 'other',
-            'extension': extension[1] if extension else None, 'context': head[1], 'exten': head[2],
+            'extension': extension[1] if extension else None, 'device': modem[1] if modem else None, 'context': head[1], 'exten': head[2],
             'state': head[4], 'state_label': CHANNEL_STATES.get(head[4], head[4]), 'application': head[5],
             'data': '!'.join(parts[6:-7]), 'caller_id': tail[0], 'duration_seconds': _int(tail[4]),
             'bridge_id': tail[5], 'unique_id': tail[6],
@@ -319,10 +320,35 @@ def canon(number):
     return n
 
 
-def view_device():
-    value = dict(CACHE.get('device', 3, lambda: parse_device(CTX.cli(RAW_COMMANDS['device']))))
+def view_device(device=None):
+    device = device or CTX.modems.default_id()
+    value = dict(CACHE.get('device:' + device, 3, lambda: parse_device(CTX.cli(RAW_COMMANDS['device'].format(device=device)))))
     value['checked_at'] = time.time()
     return value
+
+
+def view_modems():
+    """Configured modems with their live state, and modems that are plugged in but not configured."""
+    value = CTX.modems.view()
+    for modem in value['modems']:
+        modem['live'] = None
+        if modem['enabled']:
+            try:
+                d = view_device(modem['id'])
+                modem['live'] = {k: d[k] for k in ('state', 'registration', 'registered', 'provider', 'signal', 'voice', 'sms', 'model', 'subscriber_number')}
+                modem['live']['ready'] = d['state'] == 'Free' and d['voice'] and d['sms']
+            except Exception:
+                pass
+    value['checked_at'] = time.time()
+    return value
+
+
+def idle():
+    """True only when Asterisk reports no channel at all; unknown counts as busy."""
+    try:
+        return re.search(r'(?m)^0 active channels$', CTX.cli('core show channels count')) is not None
+    except Exception:
+        return False
 
 
 def view_extensions():
@@ -331,13 +357,21 @@ def view_extensions():
     endpoints = CACHE.get('endpoints', 3, lambda: parse_endpoints(CTX.cli('pjsip show endpoints')))
     calls = CACHE.get('channels', 3, lambda: parse_channels(CTX.cli('core show channels concise')))
     rows = []
+    listed = CTX.modems.load()
+    active = CTX.modems.ids(listed)
+    default = CTX.modems.default_id(listed)
     for item in items:
         endpoint = endpoints.get(item['number'], {'state': 'Unknown', 'channels': 0, 'contacts': []})
         state = endpoint['state']
+        # the modem this extension dials out through; a choice that points at a removed or disabled modem falls back to the default
+        line = item.get('line') if item.get('line') in active else default
         rows.append({'number': item['number'], 'name': item['name'], 'state': state, 'state_label': ENDPOINT_STATES.get(state, state),
                      'online': bool(endpoint['contacts']) or state not in ('Unavailable', 'Unknown', 'Invalid'),
-                     'channels': endpoint['channels'], 'contacts': endpoint['contacts']})
-    return {'extensions': rows, 'calls': calls, 'sip': SIP, 'checked_at': time.time()}
+                     'channels': endpoint['channels'], 'contacts': endpoint['contacts'],
+                     'line': line, 'line_label': CTX.modems.label(line, listed), 'line_chosen': item.get('line') in active})
+    lines = [{'id': m['id'], 'label': CTX.modems.label(m, listed), 'default': m['id'] == default} for m in listed if m['enabled']]
+    calls = [{**c, 'device_label': CTX.modems.label(c['device'], listed) if c['device'] else None} for c in calls]
+    return {'extensions': rows, 'calls': calls, 'sip': SIP, 'lines': lines, 'checked_at': time.time()}
 
 
 def view_secret(number):
@@ -366,19 +400,27 @@ def view_system():
     return value
 
 
-def sms_threads(limit=200, now=None):
+def _labels():
+    listed = CTX.modems.load()
+    return {m['id']: CTX.modems.label(m, listed) for m in listed}
+
+
+def sms_threads(limit=200, now=None, device=None):
+    """Conversations, newest first: one per modem and peer number. device limits the list to one modem."""
     now = time.time() if now is None else now
+    where, params = (' WHERE device=?', [device]) if device else ('', [])
     with CTX.sms.connect() as c:
         rows = c.execute(
-            "SELECT * FROM (SELECT *, row_number() OVER (PARTITION BY number ORDER BY created DESC, rowid DESC) AS rn,"
-            " count(*) OVER (PARTITION BY number) AS n, sum(direction='in') OVER (PARTITION BY number) AS n_in"
-            " FROM messages) WHERE rn=1").fetchall()
-        recent = {r[0]: r[1] for r in c.execute('SELECT direction,count(*) FROM messages WHERE created>? GROUP BY direction', (now - 86400,))}
-        total = c.execute('SELECT count(*) FROM messages').fetchone()[0]
-    threads = {}
+            "SELECT * FROM (SELECT *, row_number() OVER (PARTITION BY device, number ORDER BY created DESC, rowid DESC) AS rn,"
+            " count(*) OVER (PARTITION BY device, number) AS n, sum(direction='in') OVER (PARTITION BY device, number) AS n_in"
+            " FROM messages" + where + ") WHERE rn=1", params).fetchall()
+        recent = {r[0]: r[1] for r in c.execute('SELECT direction,count(*) FROM messages' + (where + ' AND' if where else ' WHERE') + ' created>? GROUP BY direction', params + [now - 86400])}
+        total = c.execute('SELECT count(*) FROM messages' + where, params).fetchone()[0]
+    threads, labels = {}, _labels()
     for row in rows:
         key = canon(row['number'])
-        thread = threads.setdefault(key, {'number': key, 'count': 0, 'in_count': 0, 'last': None})
+        thread = threads.setdefault((row['device'], key), {'number': key, 'device': row['device'], 'device_label': labels.get(row['device'], row['device']),
+                                                           'device_active': row['device'] in labels, 'count': 0, 'in_count': 0, 'last': None})
         thread['count'] += row['n']
         thread['in_count'] += row['n_in']
         if thread['last'] is None or row['created'] > thread['last']['created']:
@@ -390,22 +432,31 @@ def sms_threads(limit=200, now=None):
     return {'threads': ordered, 'thread_total': len(threads), 'total': total, 'recent': {'in': recent.get('in', 0), 'out': recent.get('out', 0)}, 'health': CTX.sms.health()}
 
 
-def sms_messages(key, before=None, limit=50):
+def _numbers(c, key, device):
+    """The stored forms of a canonical number, within one modem when device is given."""
+    sql, params = ('SELECT DISTINCT number FROM messages WHERE device=?', [device]) if device else ('SELECT DISTINCT number FROM messages', [])
+    return [r[0] for r in c.execute(sql, params) if canon(r[0]) == key]
+
+
+def sms_messages(key, before=None, limit=50, device=None):
     if not 1 <= limit <= 200:
         raise ValueError('请求参数不正确')
     with CTX.sms.connect() as c:
-        numbers = [r[0] for r in c.execute('SELECT DISTINCT number FROM messages') if canon(r[0]) == key]
+        numbers = _numbers(c, key, device)
         rows = []
         if numbers:
             sql = 'SELECT ' + ','.join(MESSAGE_KEYS) + ' FROM messages WHERE number IN (' + ','.join('?' * len(numbers)) + ')'
             params = list(numbers)
+            if device:
+                sql += ' AND device=?'
+                params.append(device)
             if before is not None:
                 sql += ' AND created<?'
                 params.append(before)
             rows = [dict(r) for r in c.execute(sql + ' ORDER BY created DESC, rowid DESC LIMIT ?', params + [limit + 1])]
     for row in rows:
         row['code'] = CTX.sms.extract_code(row['body']) if row['direction'] == 'in' else None
-    return {'number': key, 'messages': rows[:limit][::-1], 'has_more': len(rows) > limit}
+    return {'number': key, 'device': device, 'messages': rows[:limit][::-1], 'has_more': len(rows) > limit}
 
 
 def _cell(value):
@@ -417,24 +468,31 @@ def _cell(value):
 def sms_csv():
     out = io.StringIO()
     writer = csv.writer(out)
-    writer.writerow(['时间（北京时间）', '方向', '号码', '内容', '状态', '说明'])
+    # the modem column appears once the gateway has, or had, more than one modem
+    labels = _labels()
     with CTX.sms.connect() as c:
-        for r in c.execute('SELECT created,direction,number,body,status,detail FROM messages ORDER BY created, rowid'):
+        several = len(labels) > 1 or c.execute('SELECT count(DISTINCT device) FROM messages').fetchone()[0] > 1
+        writer.writerow(['时间（北京时间）', '方向', '号码', '内容', '状态', '说明'] + (['模组'] if several else []))
+        for r in c.execute('SELECT created,direction,number,body,status,detail,device FROM messages ORDER BY created, rowid'):
             when = time.strftime('%Y-%m-%d %H:%M:%S', time.gmtime(r['created'] + TZ_OFFSET))
-            writer.writerow([when, '收到' if r['direction'] == 'in' else '发出', _cell(r['number']), _cell(r['body']), r['status'], _cell(r['detail'])])
+            writer.writerow([when, '收到' if r['direction'] == 'in' else '发出', _cell(r['number']), _cell(r['body']), r['status'], _cell(r['detail'])]
+                            + ([labels.get(r['device'], r['device'])] if several else []))
     return '\ufeff' + out.getvalue()
 
 
-def sms_delete(ids=None, key=None, through=None):
+def sms_delete(ids=None, key=None, through=None, device=None):
     with CTX.sms.connect() as c:
         c.execute('PRAGMA secure_delete=ON')
         if ids is not None:
             where, params = 'id IN (' + ','.join('?' * len(ids)) + ')', list(ids)
         else:
-            numbers = [r[0] for r in c.execute('SELECT DISTINCT number FROM messages') if canon(r[0]) == key]
+            numbers = _numbers(c, key, device)
             if not numbers:
                 return {'deleted': 0, 'skipped': 0}
             where, params = 'number IN (' + ','.join('?' * len(numbers)) + ') AND created<=?', numbers + [through]
+            if device:
+                where += ' AND device=?'
+                params.append(device)
         skipped = c.execute('SELECT count(*) FROM messages WHERE ' + where + " AND status='sending'", params).fetchone()[0]
         where += " AND status<>'sending'"
         for table in ('bark_deliveries', 'bark_batches'):
@@ -475,12 +533,14 @@ def compute_availability(intervals, since, now, days=14):
             'covered_seconds': round(covered_total), 'downtime_seconds': round(down_total), 'since': since, 'checked_at': now}
 
 
-def availability(days=14, now=None):
+def availability(days=14, now=None, device=None):
+    """Share of time without a recorded incident: of one modem, or (without device) of the gateway as a whole."""
     if not 1 <= days <= 90:
         raise ValueError('请求参数不正确')
     now = time.time() if now is None else now
     with CTX.eventlog.connect() as c:
-        rows = c.execute("SELECT detected_at,resolved_at,last_seen_at,status FROM incidents WHERE quality='observed' AND detected_at IS NOT NULL").fetchall()
+        rows = c.execute("SELECT detected_at,resolved_at,last_seen_at,status FROM incidents WHERE quality='observed' AND detected_at IS NOT NULL"
+                         + (' AND device=?' if device else ''), [device] if device else []).fetchall()
         meta = c.execute("SELECT value FROM journal_meta WHERE key='legacy-import-v1'").fetchone()
     intervals = [(r['detected_at'], now if r['status'] in CTX.eventlog.OPEN else (r['resolved_at'] or r['last_seen_at'])) for r in rows]
     starts = [a for a, _ in intervals]
@@ -559,6 +619,7 @@ class Handler(BaseHTTPRequestHandler):
     GET = {
         '/api/diagnostics': ('get_diagnostics', '状态读取失败，请稍后重试'),
         '/api/device': ('get_device', '设备状态读取失败，请稍后重试'),
+        '/api/modems': ('get_modems', '模组列表读取失败，请稍后重试'),
         '/api/raw': ('get_raw', 'Asterisk 暂未就绪，请稍后刷新'),
         '/api/system': ('get_system', '系统信息读取失败，请稍后重试'),
         '/api/extensions': ('get_extensions', 'Asterisk 暂未就绪，请稍后刷新'),
@@ -580,6 +641,9 @@ class Handler(BaseHTTPRequestHandler):
         '/api/logout': 'post_logout',
         '/api/repair': 'post_repair',
         '/api/modem/reboot': 'post_repair',
+        '/api/modems/add': 'post_modems',
+        '/api/modems/update': 'post_modems',
+        '/api/modems/delete': 'post_modems',
         '/api/bark': 'post_bark',
         '/api/password': 'post_password',
         '/api/sms/send': 'post_sms_send',
@@ -616,17 +680,31 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             self.fail(503, route[1])
 
-    def get_diagnostics(self, _):
-        self.send_json(200, CTX.diagnostics.status())
+    @staticmethod
+    def device(source, required=True):
+        """The modem a request is about: ?device= or {"device": ...}. Without one, the default modem (or every modem when not required)."""
+        value = source.get('device')
+        if isinstance(value, list):
+            value = value[0]
+        if value in (None, '') and not required:
+            return None
+        return CTX.modems.resolve(value)
 
-    def get_device(self, _):
-        self.send_json(200, view_device())
+    def get_diagnostics(self, query):
+        self.send_json(200, CTX.diagnostics.status(device=self.device(query)))
+
+    def get_device(self, query):
+        self.send_json(200, view_device(self.device(query)))
+
+    def get_modems(self, _):
+        self.send_json(200, view_modems())
 
     def get_raw(self, query):
         name = query.get('name', ['device'])[0]
         if name not in RAW_COMMANDS:
             raise ValueError('请求参数不正确')
-        self.send_json(200, {'name': name, 'command': RAW_COMMANDS[name], 'output': CTX.cli(RAW_COMMANDS[name]), 'checked_at': time.time()})
+        command = RAW_COMMANDS[name].format(device=self.device(query))
+        self.send_json(200, {'name': name, 'command': command, 'output': CTX.cli(command), 'checked_at': time.time()})
 
     def get_system(self, _):
         self.send_json(200, view_system())
@@ -642,45 +720,65 @@ class Handler(BaseHTTPRequestHandler):
             self.fail(404, '分机不存在')
 
     def get_threads(self, query):
-        self.send_json(200, sms_threads(max(1, min(2000, _number(query, 'limit', 200)))))
+        self.send_json(200, sms_threads(max(1, min(2000, _number(query, 'limit', 200))), device=self._history_device(query)))
 
     def get_messages(self, query):
         key = query.get('number', [''])[0]
         if not key or len(key) > 64:
             raise ValueError('请求参数不正确')
-        self.send_json(200, sms_messages(key, _number(query, 'before', None, float), _number(query, 'limit', 50)))
+        self.send_json(200, sms_messages(key, _number(query, 'before', None, float), _number(query, 'limit', 50), self._history_device(query)))
+
+    @staticmethod
+    def _history_device(source):
+        """Optional modem filter for stored SMS and calls. Unlike live requests it may name a modem that was removed."""
+        value = source.get('device')
+        if isinstance(value, list):
+            value = value[0]
+        if value in (None, ''):
+            return None
+        if not isinstance(value, str) or not re.fullmatch(r'quectel[0-9]', value):
+            raise ValueError('请求参数不正确')
+        return value
 
     def get_sms_csv(self, _):
         self.reply(200, sms_csv(), 'text/csv; charset=utf-8', [('Content-Disposition', 'attachment; filename="ec20-sms.csv"')])
 
     def get_calls(self, query):
-        self.send_json(200, CTX.calls.query(_number(query, 'limit', 30), _number(query, 'before', None), query.get('kind', ['all'])[0]))
+        result = CTX.calls.query(_number(query, 'limit', 30), _number(query, 'before', None), query.get('kind', ['all'])[0], device=self._history_device(query))
+        labels = _labels()
+        for item in result['items']:
+            item['device_label'] = labels.get(item['device'], item['device']) if item['device'] else None
+        self.send_json(200, result)
 
     def get_blacklist(self, _):
         self.send_json(200, CTX.calls.blacklist())
 
     def get_cellular(self, query):
-        self.send_json(200, CTX.modem.cellular(fresh=query.get('fresh', ['0'])[0] == '1'))
+        self.send_json(200, CTX.modem.cellular(fresh=query.get('fresh', ['0'])[0] == '1', device=self.device(query)))
 
     def get_signal(self, query):
-        self.send_json(200, CTX.metrics.series(_number(query, 'hours', 24)))
+        self.send_json(200, CTX.metrics.series(_number(query, 'hours', 24), device=self.device(query)))
 
     def get_esim(self, query):
-        self.send_json(200, CTX.esim.status(fresh=query.get('fresh', ['0'])[0] == '1'))
+        self.send_json(200, CTX.esim.status(fresh=query.get('fresh', ['0'])[0] == '1', device=self.device(query)))
 
     def get_bark(self, _):
         self.send_json(200, CTX.sms.bark_settings())
 
     def get_incidents(self, query):
-        self.send_json(200, CTX.eventlog.query(_number(query, 'limit', 20), _number(query, 'offset', 0),
-                                               query.get('status', ['all'])[0], query.get('source', ['all'])[0]))
+        result = CTX.eventlog.query(_number(query, 'limit', 20), _number(query, 'offset', 0),
+                                    query.get('status', ['all'])[0], query.get('source', ['all'])[0], self._history_device(query))
+        labels = _labels()
+        for item in result['items']:
+            item['device_label'] = labels.get(item['device'], item['device'])
+        self.send_json(200, result)
 
     def get_incidents_csv(self, query):
-        body = CTX.eventlog.csv_export(query.get('status', ['all'])[0], query.get('source', ['all'])[0])
+        body = CTX.eventlog.csv_export(query.get('status', ['all'])[0], query.get('source', ['all'])[0], self._history_device(query), _labels())
         self.reply(200, body, 'text/csv; charset=utf-8', [('Content-Disposition', 'attachment; filename="ec20-incidents.csv"')])
 
     def get_availability(self, query):
-        self.send_json(200, availability(_number(query, 'days', 14)))
+        self.send_json(200, availability(_number(query, 'days', 14), device=self._history_device(query)))
 
     def do_POST(self):
         path = urlsplit(self.path).path
@@ -744,11 +842,46 @@ class Handler(BaseHTTPRequestHandler):
         SESSIONS.drop(token)
         self.send_json(200, {'ok': True}, [('Set-Cookie', cookie('', clear=True))])
 
-    def post_repair(self, _value, path, _token):
+    def post_repair(self, value, path, _token):
         try:
-            self.send_json(202, CTX.diagnostics.start_repair(reboot_only=path == '/api/modem/reboot'))
+            self.send_json(202, CTX.diagnostics.start_repair(reboot_only=path == '/api/modem/reboot', device=self.device(value)))
         except CTX.diagnostics.RepairConflict as e:
             self.fail(409, str(e))
+
+    def post_modems(self, value, path, _token):
+        """Add a detected modem, change one, or remove one. The telephony driver reloads its device list when needed."""
+        with CTX.lock:
+            before = CTX.modems.load()
+            extensions = [e['number'] for e in CTX.load()]
+            # Loading or stopping a device is only done while nothing is in progress on any modem.
+            driver = path.endswith(('/add', '/delete')) or any(key in value for key in ('enabled', 'usb', 'data', 'audio'))
+            if driver and not idle():
+                self.fail(409, '通话进行中或通话状态未知，暂不能调整模组')
+                return
+            restart = None
+            if path.endswith('/add'):
+                with CTX.sms.connect() as c:
+                    used = {r[0] for r in c.execute('SELECT DISTINCT device FROM messages')}
+                modem = CTX.modems.add(value, extensions, avoid=used)
+            elif path.endswith('/delete'):
+                modem = CTX.modems.remove(value.get('id'))
+            else:
+                modem, driver = CTX.modems.update(value, extensions)
+                old = next(m for m in before if m['id'] == modem['id'])
+                # the driver keeps its ports open: a modem that moved to other ports has to reconnect
+                if old['enabled'] and modem['enabled'] and any(old[k] != modem[k] for k in ('usb', 'data', 'audio')):
+                    restart = modem['id']
+            try:
+                CTX.apply_modems(driver, restart)
+            except Exception:
+                CTX.modems.save(before)
+                try:
+                    CTX.apply_modems(driver)   # back to the configuration of the previous list
+                except Exception:
+                    pass
+                raise
+        CACHE.clear()
+        self.send_json(200, {'ok': True, 'id': modem['id'], **view_modems()})
 
     def post_bark(self, value, _path, _token):
         self.send_json(200, CTX.sms.save_bark_settings(value))
@@ -757,7 +890,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_json(200, CTX.sms.test_bark(value))
 
     def post_sms_send(self, value, _path, _token):
-        self.send_json(200, CTX.sms.send(value))
+        self.send_json(200, CTX.sms.send({**value, 'device': self.device(value)}))
 
     def post_sms_delete(self, value, _path, _token):
         has_ids, has_number = 'ids' in value, 'number' in value
@@ -774,7 +907,7 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError('请求参数不正确')
         if type(through) not in (int, float) or not math.isfinite(through) or not 0 < through < 1e11:
             raise ValueError('请求参数不正确')
-        self.send_json(200, sms_delete(key=number, through=through))
+        self.send_json(200, sms_delete(key=number, through=through, device=self._history_device(value)))
 
     def post_calls_settings(self, value, _path, _token):
         self.send_json(200, CTX.calls.save_settings(value))
@@ -794,17 +927,18 @@ class Handler(BaseHTTPRequestHandler):
 
     def post_esim(self, value, path, _token):
         # Switching profiles drops the mobile registration, so never during a call (or while that is unknown).
-        status = CTX.diagnostics.status(force=True)
-        if status.get('active_channels') != 0 or status.get('modem_calls') not in (0, None):
+        device = self.device(value)
+        status = CTX.diagnostics.status(force=True, device=device)
+        if status.get('own_channels') != 0 or status.get('modem_calls') not in (0, None):
             self.fail(409, '通话进行中或通话状态未知，暂不能操作 eSIM')
             return
         try:
             if path.endswith('/profile'):
-                result = CTX.esim.profile(value.get('action'), value.get('iccid'), value.get('nickname'))
+                result = CTX.esim.profile(value.get('action'), value.get('iccid'), value.get('nickname'), device=device)
             elif path.endswith('/download'):
-                result = CTX.esim.download(value.get('activation'), value.get('confirmation'))
+                result = CTX.esim.download(value.get('activation'), value.get('confirmation'), device=device)
             else:
-                result = CTX.esim.notifications(value.get('action'), value.get('seq'))
+                result = CTX.esim.notifications(value.get('action'), value.get('seq'), device=device)
         except CTX.esim.EsimError as error:
             self.fail(409, str(error))
             return
@@ -832,7 +966,14 @@ class Handler(BaseHTTPRequestHandler):
                 password = value.get('password', '') or (existing['password'] if existing else secrets.token_urlsafe(24))
                 if not isinstance(name, str) or not isinstance(password, str) or not re.fullmatch(r'[\w .-]{1,40}', name) or not re.fullmatch(r'[A-Za-z0-9_!@#%+=.,:-]{12,80}', password):
                     raise ValueError('名称请使用中文、字母或数字；密码至少 12 位，支持字母、数字及 _!@#%+=.,:-')
-                items = [e for e in items if e['number'] != number] + [{'number': number, 'name': name, 'password': password}]
+                item = {'number': number, 'name': name, 'password': password}
+                # outgoing line: a modem id, or null for the default modem; left as it was when not sent
+                line = value['line'] if 'line' in value else (existing or {}).get('line')
+                if line not in (None, ''):
+                    if 'line' in value and line not in CTX.modems.ids():
+                        raise ValueError('外呼线路不存在或已停用')
+                    item['line'] = line
+                items = [e for e in items if e['number'] != number] + [item]
             CTX.persist(sorted(items, key=lambda e: e['number']))
         CACHE.clear()
         self.send_json(200, {'ok': True, 'number': number, 'created': not delete and existing is None})

@@ -18,10 +18,11 @@ function newSmsId(): string {
   return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')
 }
 
-export interface SendTarget { id: string; number: string; body: string }
+export interface SendTarget { id: string; number: string; body: string; device?: string }
 
-export function draftIdFor(prev: SendTarget | null, number: string, body: string): string {
-  if (prev && prev.number === number && prev.body === body) return prev.id
+/** The id to send with: the previous one only for a retry of the very same message through the same modem. */
+export function draftIdFor(prev: SendTarget | null, number: string, body: string, device?: string): string {
+  if (prev && prev.number === number && prev.body === body && (prev.device || '') === (device || '')) return prev.id
   return newSmsId()
 }
 

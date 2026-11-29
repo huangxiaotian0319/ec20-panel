@@ -19,6 +19,6 @@ cp -R "$ROOT/web/dist" "$STAGE/s/www"
 [ "$ACTION" != install ] || cp "$ROOT/.env" "$STAGE/s/.env"
 rm -rf "$STAGE/s/backend/.devdata" "$STAGE/s/backend/dev_server.py"
 find "$STAGE/s" -name __pycache__ -type d -prune -exec rm -rf {} +
-COPYFILE_DISABLE=1 tar -C "$STAGE/s" -czf "$STAGE/stage.tgz" .
+COPYFILE_DISABLE=1 tar --no-xattrs -C "$STAGE/s" -czf "$STAGE/stage.tgz" .
 scp -q "$STAGE/stage.tgz" "$TARGET:/tmp/ec20-stage.tgz"
 ssh "$TARGET" "set -e; rm -rf $BASE-staging; mkdir -p $BASE-staging; tar -xzf /tmp/ec20-stage.tgz -C $BASE-staging; rm /tmp/ec20-stage.tgz; sh $BASE-staging/deploy/$ACTION.sh $BASE-staging"

@@ -1,6 +1,6 @@
 # Panel image: the Asterisk image plus Python (backend) and lpac (eSIM management).
 FROM local/asterisk-ec20:lan
 RUN apk add --no-cache python3 lpac
-COPY panel/server.py panel/panelapi.py panel/sms.py panel/diagnostics.py panel/eventlog.py panel/calls.py panel/modem.py panel/metrics.py panel/esim.py /opt/ec20-panel/
+COPY panel/server.py panel/panelapi.py panel/sms.py panel/diagnostics.py panel/eventlog.py panel/calls.py panel/modem.py panel/modems.py panel/metrics.py panel/esim.py /opt/ec20-panel/
 RUN chmod 755 /opt/ec20-panel/sms.py
 CMD ["python3", "/opt/ec20-panel/server.py"]

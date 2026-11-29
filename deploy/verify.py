@@ -1,6 +1,6 @@
-"""Post-deploy check for EC20 panel v2. Run inside the asterisk container:
+"""Post-deploy check for the EC20 panel. Run inside the asterisk container:
 
-    docker exec asterisk-ec20-lan python3 /var/lib/asterisk/db/verify-panel-v2.py
+    docker exec asterisk-ec20-lan python3 /var/lib/asterisk/db/verify-panel.py
 
 Goes through nginx (TLS, real host name) with the stored panel login. Read-only: no repair,
 reboot, SMS or Bark request is ever sent with a valid CSRF token. Prints no credentials.
@@ -61,11 +61,12 @@ print('Static UI: index, %d assets, SPA fallback, security headers: passed' % le
 code, body, _ = request('/api/session')
 assert code == 200 and json.loads(body)['authenticated'] is False
 basic = 'Basic ' + base64.b64encode((auth['username'] + ':' + auth['password']).encode()).decode()
-for path in ('/api/diagnostics', '/api/extensions', '/api/sms/threads', '/api/incidents', '/api/bark', '/api/calls', '/api/blacklist', '/api/cellular', '/api/esim', '/api/sms/export.csv'):
+for path in ('/api/diagnostics', '/api/extensions', '/api/sms/threads', '/api/incidents', '/api/bark', '/api/calls', '/api/blacklist', '/api/cellular', '/api/esim', '/api/sms/export.csv', '/api/modems'):
     code, _, h = request(path)
     assert code == 401 and 'www-authenticate' not in h, (path, code)
     assert request(path, headers={'Authorization': basic})[0] == 401, path
-for path in ('/api/repair', '/api/modem/reboot', '/api/sms/send', '/api/sms/delete', '/api/extensions/save', '/api/password', '/api/calls/delete', '/api/blacklist/add', '/api/esim/profile', '/api/esim/download'):
+for path in ('/api/repair', '/api/modem/reboot', '/api/sms/send', '/api/sms/delete', '/api/extensions/save', '/api/password', '/api/calls/delete', '/api/blacklist/add', '/api/esim/profile', '/api/esim/download',
+             '/api/modems/add', '/api/modems/update', '/api/modems/delete'):
     assert request(path, 'POST')[0] == 401, path
 print('Unauthenticated access and legacy Basic auth: refused')
 
@@ -85,6 +86,25 @@ assert d['host']['fresh'] and d['host']['firewall_blocked'] and not d['host']['w
 assert d['host']['cron_enabled'] and d['host']['enabled']
 print('Module:', d['state'], 'voice:', d['voice'], 'SMS:', d['sms'], 'SMS events:', d['sms_connected'])
 print('Host snapshot: fresh; cellular Internet blocked; scheduled monitor enabled')
+# Every enabled modem: reachable through its own device nodes, known to the driver, checked by the host watchdog.
+listing = fetch('/api/modems', cookie)
+active = [m for m in listing['modems'] if m['enabled']]
+assert active and sum(m['default'] for m in active) == 1, 'no enabled modem, or no default one'
+for m in active:
+    line = '%s (%s) on USB port %s' % (m['label'], m['id'], m['usb'] or 'not bound yet')
+    if not m['plugged']:
+        print('Modem:', line + ': NOT PLUGGED IN')
+        continue
+    assert m['present'] and not m['problem'], (m['id'], m['problem'])
+    for role in ('data', 'audio'):
+        assert os.path.exists('/dev/ec20/%s-%s' % (m['id'], role)), (m['id'], role)
+    own = fetch('/api/diagnostics?device=' + m['id'], cookie)
+    assert own['device'] == m['id'] and own['usb_control'] and own['usb_audio'], m['id']
+    assert fetch('/api/device?device=' + m['id'], cookie)['name'] == m['id'], m['id']
+    assert own['host']['watchdog_state'] != 'unknown' and time.time() - own['host']['watchdog_checked_at'] < 200, (m['id'], 'the host watchdog has not checked this modem')
+    print('Modem:', line + ':', own['state'], 'voice:', own['voice'], 'SMS:', own['sms'], 'spare AT port:', 'yes' if m['ports']['side'] else 'no')
+assert request('/api/device?device=quectel9', headers={'Cookie': cookie})[0] == 400
+print('Modems: %d configured, %d enabled, %d plugged in but not configured' % (len(listing['modems']), len(active), len(listing['detected'])))
 device = fetch('/api/device', cookie)
 assert device['state'] and 'level' in device['signal']
 extensions = fetch('/api/extensions', cookie)
@@ -115,7 +135,8 @@ print('Cellular details: %s; signal samples in the last hour: %d; eSIM: %s' % (
 print('API: device, %d extensions (no passwords listed), %d SMS threads, %d incidents, CSV, availability, system %s: passed'
       % (len(extensions['extensions']), len(threads['threads']), incidents['total'], system['panel_version']))
 
-for path in ('/api/repair', '/api/modem/reboot', '/api/sms/send', '/api/sms/delete', '/api/sms/bark-test', '/api/calls/settings', '/api/calls/delete', '/api/blacklist/add', '/api/blacklist/delete', '/api/esim/profile', '/api/esim/download', '/api/esim/notifications'):
+for path in ('/api/repair', '/api/modem/reboot', '/api/sms/send', '/api/sms/delete', '/api/sms/bark-test', '/api/calls/settings', '/api/calls/delete', '/api/blacklist/add', '/api/blacklist/delete', '/api/esim/profile', '/api/esim/download', '/api/esim/notifications',
+             '/api/modems/add', '/api/modems/update', '/api/modems/delete'):
     assert request(path, 'POST', headers={'Cookie': cookie})[0] == 403, path
 evil = {'Cookie': cookie, 'X-CSRF-Token': session['csrf'], 'Origin': 'https://evil.example'}
 assert request('/api/logout', 'POST', headers=evil)[0] == 403
@@ -125,4 +146,4 @@ print('CSRF token and origin checks: passed; no repair, reboot, SMS or Bark requ
 assert request('/api/logout', 'POST', headers={'Cookie': cookie, 'X-CSRF-Token': session['csrf']})[0] == 200
 assert request('/api/diagnostics', headers={'Cookie': cookie})[0] == 401
 print('Logout: session revoked')
-print('PASS: EC20 panel v2 verified')
+print('PASS: EC20 panel verified')

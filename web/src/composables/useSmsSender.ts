@@ -12,23 +12,24 @@ export interface SmsSendOutcome {
 export function useSmsSender() {
   const draft = ref<SendTarget | null>(null)
   const sending = ref(false)
-  const pending = ref<{ number: string; body: string; detail: string } | null>(null)
+  const pending = ref<{ number: string; body: string; detail: string; device?: string } | null>(null)
 
-  function ensureDraft(number: string, body: string) {
-    draft.value = { id: draftIdFor(draft.value, number, body), number, body }
+  function ensureDraft(number: string, body: string, device?: string) {
+    draft.value = { id: draftIdFor(draft.value, number, body, device), number, body, device }
   }
 
-  async function deliver(number: string, body: string): Promise<SmsSendOutcome> {
-    ensureDraft(number, body)
+  /** device: the modem to send through; left out on a gateway with one modem. */
+  async function deliver(number: string, body: string, device?: string): Promise<SmsSendOutcome> {
+    ensureDraft(number, body, device)
     sending.value = true
     try {
       const r = await apiPost<{ id: string; status: string; detail?: string }>('/sms/send', {
-        id: draft.value!.id, number, body
+        id: draft.value!.id, number, body, ...(device ? { device } : {})
       })
       const next = nextSendDraft({ id: draft.value!.id, text: body }, { status: r.status })
-      draft.value = { id: next.id, number, body: next.text }
+      draft.value = { id: next.id, number, body: next.text, device }
       if (r.status === 'unknown' || r.status === 'sending') {
-        pending.value = { number, body, detail: r.detail || '' }
+        pending.value = { number, body, detail: r.detail || '', device }
       } else {
         pending.value = null
       }
@@ -40,12 +41,12 @@ export function useSmsSender() {
     }
   }
 
-  function resend(): { number: string; body: string } | null {
+  function resend(): { number: string; body: string; device?: string } | null {
     if (!pending.value) return null
-    const { number, body } = pending.value
+    const { number, body, device } = pending.value
     pending.value = null
-    draft.value = { id: draftIdFor(null, number, body), number, body }
-    return { number, body }
+    draft.value = { id: draftIdFor(null, number, body, device), number, body, device }
+    return { number, body, device }
   }
 
   function discard() {

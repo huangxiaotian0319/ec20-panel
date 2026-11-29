@@ -17,6 +17,7 @@ from http.server import ThreadingHTTPServer
 BACKEND = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(BACKEND))
 sys.path.insert(0, str(BACKEND / 'tests'))
+sys.path.insert(0, str(BACKEND / 'fixtures'))
 
 import panelapi
 import server
@@ -27,6 +28,8 @@ import calls
 import esim
 import metrics
 import modem
+import modems
+import fakeusb
 from test_panelapi import Client, FakeCLI, PASSWORD
 
 TMP = tempfile.TemporaryDirectory()
@@ -36,7 +39,11 @@ for d in (ETC, DATA, LOG):
     d.mkdir()
 server.ROOT, server.DATA = ETC, DATA
 sms.DATA, sms.DB, sms.CFG = DATA, DATA / 'panel-sms.sqlite3', DATA / 'panel-sms-config.json'
-diagnostics.DATA = eventlog.DATA = calls.DATA = metrics.DATA = DATA
+diagnostics.DATA = eventlog.DATA = calls.DATA = metrics.DATA = modems.DATA = DATA
+# one EC20 on USB port 1-4, as on a gateway with a single modem
+fakeusb.use(modems, ROOT)
+fakeusb.plug(ROOT, '1-4')
+modems.sync()
 calls.CDR_DB = LOG / 'master.db'
 TARGET = {'name': 'T', 'url': 'https://bark.invalid/key', 'enabled': True}
 
@@ -100,7 +107,7 @@ AT = {
 sent_at = []
 
 
-def fake_exchange(command, timeout=3.0):
+def fake_exchange(command, timeout=3.0, device=None):
     """Byte-for-byte reply framing captured from a real EC20 (QTEMP has no blank line before OK)."""
     sent_at.append(command)
     if command not in AT:
@@ -232,8 +239,8 @@ class SmsTests(unittest.TestCase):
 class ModemTests(unittest.TestCase):
     def setUp(self):
         self.old = modem.exchange, modem.available
-        modem.exchange, modem.available = fake_exchange, lambda: True
-        modem._cache = None
+        modem.exchange, modem.available = fake_exchange, lambda device=None: True
+        modem._cache = {}
         sent_at.clear()
 
     def tearDown(self):
@@ -249,9 +256,9 @@ class ModemTests(unittest.TestCase):
         self.assertEqual(modem.at('temperature'), ['+QTEMP: 35,33,31'])  # single CRLF before OK
         self.assertEqual(modem.at('firmware'), ['EC20CEFAGR08A03M4G'])
         self.assertEqual(len(modem.at('contexts')), 2)
-        modem.exchange = lambda command, timeout=3.0: command + '\r\r\n+QCSQ: "LTE",-62,-102,66,-18\r\n\r\nOK\r\n'  # port with echo on
+        modem.exchange = lambda command, timeout=3.0, device=None: command + '\r\r\n+QCSQ: "LTE",-62,-102,66,-18\r\n\r\nOK\r\n'  # port with echo on
         self.assertEqual(modem.at('quality'), ['+QCSQ: "LTE",-62,-102,66,-18'])
-        modem.exchange = lambda command, timeout=3.0: '\r\n+CME ERROR: 10\r\n'
+        modem.exchange = lambda command, timeout=3.0, device=None: '\r\n+CME ERROR: 10\r\n'
         with self.assertRaises(modem.ModemError):
             modem.at('iccid')
 
@@ -280,17 +287,17 @@ class ModemTests(unittest.TestCase):
         self.assertEqual(modem.parse_quality(['+QCSQ: "NOSERVICE"'])['rsrp'], None)
         self.assertEqual(modem.parse_cell(['+QENG: "servingcell","SEARCH"']), None)
         self.assertEqual(modem.parse_cell(['+QENG: "servingcell","LIMSRV","GSM",460,00,4E21,2A3B,25,60,-,-71,255,255,0,38,38,1,-,-,-,-,-,-,-,-,-,"-"']), {'state': 'LIMSRV', 'rat': 'GSM'})
-        modem.exchange = lambda command, timeout=3.0: '\r\nERROR\r\n' if 'QTEMP' in command else fake_exchange(command)
+        modem.exchange = lambda command, timeout=3.0, device=None: '\r\nERROR\r\n' if 'QTEMP' in command else fake_exchange(command)
         d = modem.cellular(fresh=True)
         self.assertTrue(d['available'])
         self.assertIsNone(d['temperature'])
         self.assertEqual(len(d['errors']), 1)
 
-        def dead(command, timeout=3.0):
+        def dead(command, timeout=3.0, device=None):
             raise OSError('gone')
         modem.exchange = dead
         self.assertFalse(modem.cellular(fresh=True)['available'])
-        modem.available = lambda: False
+        modem.available = lambda device=None: False
         self.assertFalse(modem.cellular()['available'])
 
 
@@ -484,8 +491,8 @@ class EsimTests(unittest.TestCase):
             {'iccid': '89852000001234567890', 'isdpAid': 'A2', 'profileState': 'disabled', 'profileNickname': None, 'serviceProviderName': 'Demo', 'profileName': 'Travel', 'profileClass': 'operational'}]}))
         self.old = esim.LPAC, modem.available
         esim.LPAC = [sys.executable, str(BACKEND / 'fixtures' / 'fake_lpac.py'), '--state', str(self.state)]
-        modem.available = lambda: True
-        esim._cache = None
+        modem.available = lambda device=None: True
+        esim._cache = {}
 
     def tearDown(self):
         esim.LPAC, modem.available = self.old
@@ -532,9 +539,9 @@ class EsimTests(unittest.TestCase):
         self.assertIn('没有检测到 eUICC', s['message'])
         with self.assertRaises(esim.EsimError):
             esim.profile('enable', '89860012345678901232')
-        modem.available = lambda: False
+        modem.available = lambda device=None: False
         self.assertEqual(esim.status()['supported'], False)
-        modem.available = lambda: True
+        modem.available = lambda device=None: True
         esim.LPAC = None
         self.assertEqual(esim.status(), {'supported': False, 'reason': '镜像内没有 lpac'})
 
@@ -581,7 +588,7 @@ class HttpTests(unittest.TestCase):
         calls.configure(cls.cli, sms)
         panelapi.configure(cli=cls.cli, load=server.load, persist=server.persist, lock=server.LOCK, auth=server.AUTH,
                            change_password=server.change_panel_password, sms=sms, diagnostics=diagnostics, eventlog=eventlog,
-                           modem=modem, calls=calls, metrics=metrics, esim=esim)
+                           modem=modem, calls=calls, metrics=metrics, esim=esim, modems=modems, apply_modems=server.apply_modems)
         cls.httpd = ThreadingHTTPServer(('127.0.0.1', 0), panelapi.Handler)
         cls.port = cls.httpd.server_address[1]
         threading.Thread(target=cls.httpd.serve_forever, daemon=True).start()
@@ -593,11 +600,11 @@ class HttpTests(unittest.TestCase):
 
     def setUp(self):
         panelapi.SESSIONS, panelapi.THROTTLE, panelapi.CACHE, panelapi.DEV = panelapi.Sessions(), panelapi.Throttle(), panelapi.Cache(), False
-        diagnostics._cache = None
+        diagnostics._cache = {}
         self.cli.overrides.clear()
         self.cli.db.clear()
         self.old = modem.exchange, modem.available, esim.LPAC
-        modem.exchange, modem.available, modem._cache, esim._cache = fake_exchange, lambda: True, None, None
+        modem.exchange, modem.available, modem._cache, esim._cache = fake_exchange, lambda device=None: True, {}, {}
         state = DATA / 'fake-euicc.json'
         state.write_text(json.dumps({'euicc': True, 'eid': '8904', 'seq': 1, 'next': 1, 'notifications': [], 'profiles': [
             {'iccid': '89860012345678901232', 'isdpAid': 'A1', 'profileState': 'enabled', 'profileNickname': None, 'serviceProviderName': 'CM', 'profileName': 'CMCC', 'profileClass': 'operational'},
@@ -662,7 +669,7 @@ class HttpTests(unittest.TestCase):
     def test_cellular_signal_sms(self):
         s, _, b = self.c.call_json('GET', '/api/cellular')
         self.assertEqual((s, b['available'], b['network']['band'], b['signal']['rsrp'], b['ims']['volte']), (200, True, 'LTE BAND 3', -103, True))
-        modem.available = lambda: False
+        modem.available = lambda device=None: False
         s, _, b = self.c.call_json('GET', '/api/cellular?fresh=1')
         self.assertEqual((s, b['available']), (200, False))
         with metrics.connect() as c:

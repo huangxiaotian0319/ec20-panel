@@ -6,6 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import sqlite3
 import time
 import uuid
@@ -44,6 +45,9 @@ def connect(write=False):
     CREATE INDEX IF NOT EXISTS action_incident ON incident_actions(incident_id,at);
     CREATE TABLE IF NOT EXISTS journal_meta(key TEXT PRIMARY KEY,value TEXT);
     ''')
+    # the modem an incident is about; entries from before several modems were supported belong to the first one
+    if 'device' not in [r[1] for r in c.execute('PRAGMA table_info(incidents)')]:
+        c.execute("ALTER TABLE incidents ADD COLUMN device TEXT NOT NULL DEFAULT 'quectel0'")
     try:
         if write:
             c.execute('BEGIN IMMEDIATE')
@@ -57,8 +61,9 @@ def connect(write=False):
         c.close()
 
 
-def current(c):
-    return c.execute("SELECT * FROM incidents WHERE quality='observed' AND status IN (?,?,?,?,?) ORDER BY last_seen_at DESC LIMIT 1", OPEN).fetchone()
+def current(c, device='quectel0'):
+    """The open incident of a modem; every modem has its own."""
+    return c.execute("SELECT * FROM incidents WHERE quality='observed' AND status IN (?,?,?,?,?) AND device=? ORDER BY last_seen_at DESC LIMIT 1", OPEN + (device,)).fetchone()
 
 
 def add_action(c, ident, at, source, action, result, message, external_key=None):
@@ -70,10 +75,10 @@ def add_action(c, ident, at, source, action, result, message, external_key=None)
               (ident, at, source, action, result, message[:500], external_key))
 
 
-def create(c, now, source, code, reason, evidence, ident=None, quality='observed', external_key=None, detected=True):
+def create(c, now, source, code, reason, evidence, ident=None, quality='observed', external_key=None, detected=True, device='quectel0'):
     ident = ident or uuid.uuid4().hex
-    c.execute('INSERT OR IGNORE INTO incidents(id,source,status,detected_at,last_seen_at,reason_code,reason,evidence,quality,external_key) VALUES(?,?,?,?,?,?,?,?,?,?)',
-              (ident, source, 'observing' if quality == 'observed' else 'historical_unknown', now if detected else None, now, code, reason[:500], json.dumps(snapshot(evidence), ensure_ascii=False), quality, external_key))
+    c.execute('INSERT OR IGNORE INTO incidents(id,source,status,detected_at,last_seen_at,reason_code,reason,evidence,quality,external_key,device) VALUES(?,?,?,?,?,?,?,?,?,?,?)',
+              (ident, source, 'observing' if quality == 'observed' else 'historical_unknown', now if detected else None, now, code, reason[:500], json.dumps(snapshot(evidence), ensure_ascii=False), quality, external_key, device))
     return ident
 
 
@@ -88,11 +93,11 @@ def classify(p):
     return 'channel_not_ready', '电话或短信通道未就绪，或状态无法完整读取'
 
 
-def observe(health, checks=1, p=None, now=None):
+def observe(health, checks=1, p=None, now=None, device='quectel0'):
     now = time.time() if now is None else now
     p = snapshot(p or {})
     with connect(True) as c:
-        row = current(c)
+        row = current(c, device)
         healthy = health == 'healthy' or (health == 'busy' and str(p.get('registration', '')).startswith('Registered') and p.get('voice') and p.get('sms'))
         if healthy:
             if row:
@@ -112,7 +117,7 @@ def observe(health, checks=1, p=None, now=None):
         else:
             code, reason = classify(p)
         if not row:
-            ident = create(c, now, 'automatic', code, reason, p)
+            ident = create(c, now, 'automatic', code, reason, p, device=device)
             add_action(c, ident, now, 'automatic', 'detected', 'observed', reason)
             row = c.execute('SELECT * FROM incidents WHERE id=?', (ident,)).fetchone()
         elif row['reason_code'] != code:
@@ -127,15 +132,15 @@ def observe(health, checks=1, p=None, now=None):
                   (now, max(checks, row['checks']), code, reason, json.dumps(p, ensure_ascii=False), confirmed, state, row['id']))
 
 
-def action(action_name, message, result='requested', source='automatic', p=None, ident=None, now=None):
+def action(action_name, message, result='requested', source='automatic', p=None, ident=None, now=None, device='quectel0'):
     now = time.time() if now is None else now
     with connect(True) as c:
-        row = c.execute('SELECT * FROM incidents WHERE id=?', (ident,)).fetchone() if ident else current(c)
+        row = c.execute('SELECT * FROM incidents WHERE id=?', (ident,)).fetchone() if ident else current(c, device)
         if not row:
             code, reason = classify(p or {})
             if source == 'manual' and (p or {}).get('state') == 'Free':
                 code, reason = 'manual_operation', '用户主动执行模块维护；操作前电话短信通道就绪'
-            ident = create(c, now, source, code, reason, p or {}, ident=ident)
+            ident = create(c, now, source, code, reason, p or {}, ident=ident, device=device)
             row = c.execute('SELECT * FROM incidents WHERE id=?', (ident,)).fetchone()
         ident = row['id']
         state = row['status']
@@ -154,10 +159,14 @@ def action(action_name, message, result='requested', source='automatic', p=None,
         return ident
 
 
-def query(limit=50, offset=0, status='all', source='all'):
+def query(limit=50, offset=0, status='all', source='all', device=None):
+    """Incidents, newest first. device limits the list and the counters to one modem."""
     if not 1 <= limit <= 5000 or not 0 <= offset <= 1000000 or status not in ('all', 'open', 'recovered', 'failed', 'historical') or source not in ('all', 'automatic', 'manual', 'historical'):
         raise ValueError('日志查询参数不正确')
     where, params = [], []
+    if device:
+        where.append('device=?')
+        params.append(device)
     if status == 'open':
         where.append("status IN ('observing','confirmed','repairing','waiting','failed') AND quality='observed'")
     elif status == 'recovered':
@@ -181,21 +190,28 @@ def query(limit=50, offset=0, status='all', source='all'):
             row['actions'] = [dict(a) for a in c.execute('SELECT at,source,action,result,message FROM incident_actions WHERE incident_id=? ORDER BY at,id', (row['id'],))]
             for a in row['actions']:
                 a['label'] = ACTIONS.get(a['action'], a['action'])
-        counts = {k: c.execute('SELECT count(*) FROM incidents WHERE status=?', (k,)).fetchone()[0] for k in LABELS}
-    return {'items': rows, 'total': total, 'limit': limit, 'offset': offset, 'counts': counts, 'checked_at': time.time()}
+        mine, who = (' AND device=?', [device]) if device else ('', [])
+        counts = {k: c.execute('SELECT count(*) FROM incidents WHERE status=?' + mine, [k] + who).fetchone()[0] for k in LABELS}
+        devices = [r[0] for r in c.execute('SELECT DISTINCT device FROM incidents ORDER BY device')]
+    return {'items': rows, 'total': total, 'limit': limit, 'offset': offset, 'counts': counts, 'devices': devices, 'checked_at': time.time()}
 
 
-def csv_export(status='all', source='all'):
-    rows = query(5000, 0, status, source)['items']
+def csv_export(status='all', source='all', device=None, labels=None):
+    """labels: {modem id: name}. The modem column appears once the journal, or the gateway, knows more than one modem."""
+    result = query(5000, 0, status, source, device)
+    rows, labels = result['items'], labels or {}
+    several = len(set(result['devices']) | set(labels)) > 1
     out = io.StringIO()
     writer = csv.writer(out)
-    writer.writerow(['发现时间(北京时间)', '确认异常时间', '来源', '状态', '异常症状/原因', '首次修复时间', '确认恢复时间', '异常持续秒数', '修复耗时秒数', '修复过程', '证据类型'])
+    writer.writerow(['发现时间(北京时间)', '确认异常时间', '来源', '状态', '异常症状/原因', '首次修复时间', '确认恢复时间', '异常持续秒数', '修复耗时秒数', '修复过程', '证据类型'] + (['模组'] if several else []))
     def stamp(t):
         return time.strftime('%Y-%m-%d %H:%M:%S', time.gmtime(t+8*3600)) if t else '未记录'
     for row in rows:
         values = [stamp(row['detected_at']), stamp(row['confirmed_at']), row['source'], row['status_label'], row['reason'], stamp(row['repair_started_at']), stamp(row['resolved_at']),
                   int(row['duration_seconds']) if row['duration_seconds'] is not None else '', int(row['repair_seconds']) if row['repair_seconds'] is not None else '',
                   '；'.join(stamp(a['at'])+' '+a['label']+' '+a['message'] for a in row['actions']), row['quality']]
+        if several:
+            values.append(labels.get(row['device'], row['device']))
         writer.writerow(["'"+v if isinstance(v, str) and v.startswith(('=', '+', '-', '@')) else v for v in values])
     return '\ufeff'+out.getvalue()
 
@@ -248,16 +264,21 @@ def main():
     sub = parser.add_subparsers(dest='command', required=True)
     sub.add_parser('import-history')
     p = sub.add_parser('observe')
+    p.add_argument('--device', default='quectel0')
     p.add_argument('health')
     p.add_argument('checks', type=int)
     for k in ('state', 'registration', 'signal', 'provider', 'voice', 'sms', 'active_channels', 'modem_calls', 'tasks', 'commands', 'usb_audio', 'usb_control'):
         p.add_argument(k, nargs='?', default='')
     p = sub.add_parser('action')
+    p.add_argument('--device', default='quectel0')
     p.add_argument('action')
     p.add_argument('result')
     p.add_argument('message')
     args = vars(parser.parse_args())
     command = args.pop('command')
+    device = args.pop('device', 'quectel0')
+    if not re.fullmatch(r'quectel[0-9]', device):
+        raise SystemExit(2)
     if command == 'import-history':
         import_history()
     elif command == 'observe':
@@ -271,9 +292,9 @@ def main():
                 args.pop(k, None)
         for k in ('active_channels', 'modem_calls', 'tasks', 'commands'):
             args[k] = int(args[k]) if args[k].isdigit() else None
-        observe(health, checks, args)
+        observe(health, checks, args, device=device)
     else:
-        action(args['action'], args['message'], args['result'])
+        action(args['action'], args['message'], args['result'], device=device)
     print('EC20 journal updated')
 
 

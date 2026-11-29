@@ -8,6 +8,7 @@ import { derivePill } from '../src/utils/pill'
 import { draftIdFor } from '../src/utils/sendDraft'
 import { signalFromText } from '../src/utils/labels'
 import { isThreadUnread, deleteThrough } from '../src/utils/threads'
+import { pickCurrent, showsModem, threadKey, seenKeyFor, portsProblem, ringText } from '../src/utils/modems'
 
 const healthy: DiagnosticsLike = {
   state: 'Free',
@@ -370,5 +371,56 @@ describe('call and cellular labels', () => {
     expect(cellStateLabel('NOCONN')).toBe('已驻留（空闲）')
     expect(cellStateLabel('XYZ')).toBe('XYZ')
     expect(esimOperationLabel('install')).toBe('安装')
+  })
+})
+
+describe('several modems', () => {
+  const one = [{ id: 'quectel0', label: '模组 1', enabled: true, default: true }]
+  const two = [...one, { id: 'quectel1', label: '副卡', enabled: true, default: false }]
+  it('current modem: the remembered one while in service, else the default', () => {
+    expect(pickCurrent(two, 'quectel1')).toBe('quectel1')
+    expect(pickCurrent(two, '')).toBe('quectel0')
+    expect(pickCurrent(two, 'quectel7')).toBe('quectel0')
+    expect(pickCurrent([two[0], { ...two[1], enabled: false }], 'quectel1')).toBe('quectel0')
+    expect(pickCurrent([{ ...two[0], enabled: false, default: false }, { ...two[1], default: true }], 'quectel0')).toBe('quectel1')
+    expect(pickCurrent([], 'quectel1')).toBe('quectel0')
+  })
+  it('modem tags: never with one modem, unless the record is from a removed one', () => {
+    expect(showsModem(one, 'quectel0')).toBe(false)
+    expect(showsModem(one, 'quectel1')).toBe(true)
+    expect(showsModem(two, 'quectel0')).toBe(true)
+    expect(showsModem(two, null)).toBe(false)
+    expect(showsModem([], 'quectel0')).toBe(false)
+  })
+  it('conversations and read markers are per modem; the first modem keeps its old keys', () => {
+    expect(threadKey({ device: 'quectel1', number: '10086' })).not.toBe(threadKey({ device: 'quectel0', number: '10086' }))
+    expect(threadKey({ number: '10086' })).toBe(threadKey({ device: 'quectel0', number: '10086' }))
+    expect(seenKeyFor('quectel0', '10086')).toBe('sms_seen_10086')
+    expect(seenKeyFor(undefined, '10086')).toBe('sms_seen_10086')
+    expect(seenKeyFor('quectel1', '10086')).toBe('sms_seen_quectel1_10086')
+  })
+  it('a retry keeps its id only for the same message through the same modem', () => {
+    const prev = { id: 'a'.repeat(32), number: '10086', body: 'x', device: 'quectel1' }
+    expect(draftIdFor(prev, '10086', 'x', 'quectel1')).toBe(prev.id)
+    expect(draftIdFor(prev, '10086', 'x', 'quectel0')).not.toBe(prev.id)
+    expect(draftIdFor(prev, '10086', 'x')).not.toBe(prev.id)
+    expect(draftIdFor({ id: 'b'.repeat(32), number: '10086', body: 'x' }, '10086', 'x')).toBe('b'.repeat(32))
+  })
+  it('serial port choice', () => {
+    expect(portsProblem({ data: 2, audio: 1, side: 3 }, [0, 1, 2, 3])).toBe('')
+    expect(portsProblem({ data: 2, audio: 1, side: null }, [0, 1, 2, 3])).toBe('')
+    expect(portsProblem({ data: null, audio: 1, side: null }, [0, 1, 2, 3])).toContain('请选择')
+    expect(portsProblem({ data: 2, audio: 2, side: null }, [0, 1, 2, 3])).toContain('同一个')
+    expect(portsProblem({ data: 2, audio: 1, side: 2 }, [0, 1, 2, 3])).toContain('同一个')
+    expect(portsProblem({ data: 2, audio: 9, side: null }, [0, 1, 2, 3])).toContain('不属于')
+  })
+  it('ring setting and status pill', () => {
+    expect(ringText(null)).toBe('全部分机')
+    expect(ringText(['1001', '1002'])).toBe('1001、1002')
+    expect(ringText([])).toContain('不响铃')
+    // a call on another SIM (channels exist, none of them this modem's) does not make this modem "in a call"
+    expect(derivePill({ ...healthy, active_channels: 2, own_channels: 0 }, '').text).toBe('通道就绪')
+    expect(derivePill({ ...healthy, active_channels: 2, own_channels: 1 }, '').text).toBe('通话中')
+    expect(derivePill({ ...healthy, active_channels: 2 }, '').text).toBe('通话中')
   })
 })

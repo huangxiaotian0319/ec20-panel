@@ -3,8 +3,10 @@ import { computed, onMounted, ref } from 'vue'
 import { apiGet } from '../services/api'
 import { chartShape } from '../utils/chart'
 import { fmtTime } from '../utils/format'
+import { useModemsStore } from '../stores/modems'
 
 const W = 640, H = 150
+const modems = useModemsStore()
 const hours = ref(24)
 const metric = ref('rsrp')
 const data = ref<any>(null)
@@ -16,7 +18,7 @@ const metrics = [{ value: 'rsrp', label: 'RSRP', unit: 'dBm' }, { value: 'sinr',
 async function load() {
   loading.value = true
   try {
-    const r = await apiGet(`/signal?hours=${hours.value}`)
+    const r = await apiGet(modems.scoped(`/signal?hours=${hours.value}`))
     data.value = r; err.value = ''
     // LTE quality needs the spare AT port; without it only the driver's RSSI is recorded.
     if (!r.points.some((p: any) => p[metric.value] != null) && r.points.some((p: any) => p.dbm != null)) metric.value = 'dbm'

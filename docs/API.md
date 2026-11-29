@@ -28,8 +28,8 @@ On any `401` from an authenticated endpoint: drop local session state and go to 
 
 ### GET /api/session  (no auth needed, never 401)
 ```json
-{"authenticated": false, "version": "2.2.0"}
-{"authenticated": true, "username": "admin", "csrf": "…", "version": "2.2.0"}
+{"authenticated": false, "version": "2.3.0"}
+{"authenticated": true, "username": "admin", "csrf": "…", "version": "2.3.0"}
 ```
 
 ### POST /api/login
@@ -47,6 +47,79 @@ Request `{"username": "admin", "password": "…", "remember": false}`.
 Request `{"current_password": "…", "new_password": "…", "confirm_password": "…"}`. New password 12–80
 chars, no control characters. `200 {"ok": true}` and **every session is invalidated** (including the
 caller's): go to the login page and ask the user to sign in with the new password. Username is fixed.
+
+## Modems (2.3)
+
+A gateway manages one or more modems. Each has an id (`quectel0` … `quectel9`), which is also its device
+name in Asterisk, an optional name, and is bound to the USB port it is plugged into. The **default modem**
+is the first enabled one in the list.
+
+### The `device` parameter
+
+- **Live endpoints** take an optional `device=<id>` (query parameter for GET, body field for POST). Without
+  it the default modem is meant, so a client that knows nothing about several modems keeps working.
+  An unknown or disabled id is `400` `模组不存在或已停用`.
+  `/api/diagnostics`, `/api/device`, `/api/raw`, `/api/cellular`, `/api/signal`, `/api/esim`,
+  `POST /api/repair`, `/api/modem/reboot`, `/api/sms/send`, `/api/esim/*`.
+- **History endpoints** take an optional `device` filter; without it they return the records of every
+  modem. The filter may name a modem that was removed (its records are kept).
+  `/api/sms/threads`, `/api/sms/messages`, `POST /api/sms/delete` (conversation form), `/api/calls`,
+  `/api/incidents`, `/api/incidents.csv`, `/api/availability`.
+- Stored items carry `device` and `device_label` (the name, or the id when the modem is gone): SMS threads
+  and messages, calls, incidents. An SMS conversation is a number **on one modem**: threads are keyed by
+  `device` + `number`, and have `device_active` (false when that modem is disabled or removed, in which
+  case nothing can be sent from the conversation).
+- `/api/diagnostics` additionally returns `device`, `own_channels` (channels of this modem; equal to
+  `active_channels` with a single modem; `safe_to_repair` is based on it) and reports the host watchdog's
+  result for that modem in `host.watchdog_state` / `host.watchdog_checked_at`.
+- `/api/extensions` additionally returns `lines` (`[{"id", "label", "default"}]`, the enabled modems) and
+  per extension `line` (the modem it dials out through), `line_label`, `line_chosen` (false = it follows
+  the default modem); mobile calls in `calls` have `device` / `device_label`.
+  `POST /api/extensions/save` accepts `line`: a modem id, or `null` to follow the default modem; when the
+  field is absent the stored choice is kept.
+
+### GET /api/modems   (poll every 15 s)
+```json
+{
+  "modems": [
+    {"id": "quectel0", "name": "", "label": "模组 1", "usb": "1-4", "enabled": true, "default": true,
+     "data": 2, "audio": 1, "side": 3, "ring": null,
+     "plugged": true, "present": true, "ports": {"data": true, "audio": true, "side": true},
+     "model": "Quectel EC20 / EC25", "usb_id": "2c7c:0125", "interfaces": [0, 1, 2, 3], "problem": null,
+     "live": {"state": "Free", "registration": "Registered, home network", "registered": true,
+              "provider": "CHINA MOBILE", "signal": {"rssi": 25, "dbm": -63, "level": 4},
+              "voice": true, "sms": true, "model": "EC20F", "subscriber_number": null, "ready": true}}
+  ],
+  "detected": [
+    {"usb": "1-5", "usb_id": "2c7c:0125", "model": "Quectel EC20 / EC25", "known": true, "product": "Android",
+     "interfaces": [0, 1, 2, 3], "suggestion": {"data": 2, "audio": 1, "side": 3}}
+  ],
+  "limit": 8, "checked_at": 1795953000.1
+}
+```
+- `data` / `audio` / `side`: USB interface numbers of the AT port the driver uses, the audio port and the
+  spare AT port (`side` may be `null`). `ports` tells whether each is reachable right now.
+- `ring`: `null` = an incoming call rings every extension; a list = only these; `[]` = hang up.
+- `problem`: a Chinese sentence when the modem is enabled but cannot work (not plugged in, ports not
+  reachable), else `null`. `live` is `null` for a disabled modem or when the driver does not answer.
+- `detected`: USB devices with serial ports that are plugged in but not configured. `known: false` means
+  the model is not in the table and the ports have to be chosen by the user (`suggestion` is all `null`).
+
+### POST /api/modems/add
+`{"usb": "1-5", "name": "副卡", "ring": ["1002"], "data": 2, "audio": 1, "side": 3}` — `usb` must be one of
+`detected`; `name` (≤ 20 characters), `ring` and the ports are optional (ports default to `suggestion`).
+`200` `{"ok": true, "id": "quectel1", …same as GET /api/modems}`. `400` validation, `409` while a call is
+active or call state is unknown.
+
+### POST /api/modems/update
+`{"id": "quectel1", …}` with any of `name`, `ring`, `enabled` (bool), `default` (`true`: make it the default
+modem), `usb` (rebind to a detected USB port), `data` / `audio` / `side`. Changing `enabled`, `usb`, `data` or
+`audio` needs the gateway to be idle (`409` otherwise); name, ring list and default can change at any time.
+The last enabled modem cannot be disabled.
+
+### POST /api/modems/delete
+`{"id": "quectel1"}` — removes it from the list (its SMS, calls and incidents stay). Needs the gateway to be
+idle. The last modem cannot be removed.
 
 ## EC20 status
 

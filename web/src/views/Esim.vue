@@ -5,6 +5,7 @@ import { apiGet, apiPost } from '../services/api'
 import { maskMiddle, fmtTime } from '../utils/format'
 import { esimOperationLabel } from '../utils/labels'
 import { copyText } from '../utils/clipboard'
+import { useModemsStore } from '../stores/modems'
 import PageHeader from '../components/PageHeader.vue'
 import ErrorState from '../components/ErrorState.vue'
 import ListSkeleton from '../components/ListSkeleton.vue'
@@ -14,6 +15,9 @@ import { Add24Regular, Copy24Regular, Eye24Regular, EyeOff24Regular, Sim24Regula
 import { Refresh } from '@element-plus/icons-vue'
 
 const router = useRouter()
+const modems = useModemsStore()
+// every request names the modem this page was opened for (the page is rebuilt when another one is picked)
+const device = modems.multiple ? modems.currentId : undefined
 const data = ref<any>(null)
 const err = ref('')
 const loading = ref(true)
@@ -24,7 +28,7 @@ const form = ref({ activation: '', confirmation: '' })
 
 async function load(fresh = false) {
   loading.value = true
-  try { data.value = await apiGet('/esim' + (fresh ? '?fresh=1' : '')); err.value = '' } catch (e: any) { err.value = e.message } finally { loading.value = false }
+  try { data.value = await apiGet(modems.scoped('/esim' + (fresh ? '?fresh=1' : ''), device)); err.value = '' } catch (e: any) { err.value = e.message } finally { loading.value = false }
 }
 onMounted(() => load())
 
@@ -34,7 +38,7 @@ const title = (p: any) => p.nickname || p.name || p.provider || '未命名配置
 
 async function act(key: string, path: string, body: any, done: string) {
   busy.value = key
-  try { await apiPost(path, body); ElMessage.success(done); await load(true); return true }
+  try { await apiPost(path, modems.body(body, device)); ElMessage.success(done); await load(true); return true }
   catch (e: any) { ElMessage.error(e.message); return false }
   finally { busy.value = '' }
 }
@@ -70,7 +74,7 @@ const notify = (action: string, seq?: number) => act('n' + (seq ?? 'all'), '/esi
 
 <template>
   <div>
-    <PageHeader title="eSIM" subtitle="管理 eUICC 上的号码配置：查看、切换、下载、删除">
+    <PageHeader title="eSIM" :subtitle="(device ? `${modems.labels[device] || device} · ` : '') + '管理 eUICC 上的号码配置：查看、切换、下载、删除'">
       <template #actions>
         <el-button v-if="data?.present" type="primary" @click="showAdd = true"><el-icon class="mr-1"><Add24Regular /></el-icon>下载配置</el-button>
         <el-button @click="load(true)" :loading="loading"><el-icon class="mr-1"><Refresh /></el-icon>刷新</el-button>

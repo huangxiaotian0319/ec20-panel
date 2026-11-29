@@ -33,7 +33,11 @@ import calls
 import esim
 import metrics
 import modem
+import modems
 import sqlite3
+
+sys.path.insert(0, str(BACKEND / 'fixtures'))
+import fakeusb
 
 DEV = Path(os.environ.get('EC20_DEV_DATA') or BACKEND / '.devdata')
 ETC = DEV / 'etc'
@@ -72,6 +76,17 @@ DEVICE_UNREG = set_field(set_field(set_field(DEVICE_BASE, 'State', 'GSM not regi
                          'RSSI', '9, -95 dBm')
 DEVICE_CFUN = set_field(DEVICE_BASE, 'State', 'Not connected')
 
+
+def device_text(text, name):
+    """The state of another modem than the first: its own identifiers, operator and signal."""
+    if name == 'quectel0':
+        return text
+    n = name[7:]
+    for key, value in (('Device', name), ('IMEI', '86000000000000' + str(int(n) + 1)), ('IMSI', '46001000000000' + str(int(n) + 1)),
+                       ('Provider Name', 'CHINA UNICOM'), ('RSSI', '19, -75 dBm'), ('Cell ID', '5A6B70' + n), ('Location area code', '7D0' + n)):
+        text = set_field(text, key, value)
+    return text
+
 EP_REGISTERED = fixture('endpoints-registered.txt')
 EP_IDLE = fixture('endpoints-idle.txt')
 EP_HEALTHY = re.sub(r'(Endpoint:\s+1002/1002\s+)In use(\s+)\d+ of inf',
@@ -90,16 +105,16 @@ class FakeCLI:
     """Answers `asterisk -rx`/`quectel` commands from fixtures, driven by .devdata/scenario."""
 
     def __init__(self):
-        self.cfun_until = 0.0
+        self.cfun_until = {}
 
     def __call__(self, command):
         name = scenario()
         if name == 'offline':
             raise RuntimeError('Asterisk 暂未就绪，请稍后刷新')
-        if command in ('quectel restart gracefully quectel0', 'quectel cmd quectel0 AT+CFUN=1,1'):
+        if re.fullmatch(r'quectel restart gracefully quectel[0-9]|quectel cmd quectel[0-9] AT\+CFUN=1,1', command):
             self._repair(command, name)
             return ''
-        if command in ('module reload res_pjsip.so', 'dialplan reload'):
+        if command in ('module reload res_pjsip.so', 'dialplan reload', 'quectel reload gracefully'):
             return ''
         if command.startswith('database '):
             return self._astdb(command.split())
@@ -128,15 +143,19 @@ class FakeCLI:
             timer.daemon = True
             timer.start()
         elif name == 'healthy' and 'AT+CFUN' in command:
-            self.cfun_until = time.monotonic() + 20.0
+            self.cfun_until[command.split()[2]] = time.monotonic() + 20.0
 
     def _answer(self, command, name):
-        if command == 'quectel show device state quectel0':
-            if name == 'unregistered':
+        if command.startswith('quectel show device state quectel'):
+            device = command.rsplit(' ', 1)[1]
+            if device not in modems.ids():
+                return 'Device ' + device + ' not found'
+            if time.monotonic() < self.cfun_until.get(device, 0):
+                return device_text(DEVICE_CFUN, device)
+            # the scenarios describe the first modem; the others stay as they are
+            if device == 'quectel0' and name == 'unregistered':
                 return DEVICE_UNREG
-            if time.monotonic() < self.cfun_until:
-                return DEVICE_CFUN
-            return DEVICE_CALL if name == 'call' else DEVICE_BASE
+            return device_text(DEVICE_CALL if name == 'call' and device == 'quectel0' else DEVICE_BASE, device)
         if command == 'pjsip show endpoints':
             return {'call': EP_REGISTERED, 'unregistered': EP_IDLE}.get(name, EP_HEALTHY)
         if command == 'core show channels concise':
@@ -146,7 +165,8 @@ class FakeCLI:
         if command == 'pjsip show contacts':
             return CONTACTS if name in ('healthy', 'call') else ''
         if command == 'quectel show devices':
-            return fixture('devices.txt')
+            head, row = fixture('devices.txt').splitlines()[:2]
+            return '\n'.join([head] + [row.replace('quectel0', d) for d in modems.ids()]) + '\n'
         if command == 'core show channels':
             return CH_CALL if name == 'call' else CH_IDLE
         if command == 'core show version':
@@ -159,8 +179,8 @@ class FakeCLI:
 _real_probe = diagnostics.probe
 
 
-def probe():
-    result = _real_probe()
+def probe(device='quectel0'):
+    result = _real_probe(device)
     online = scenario() != 'offline'
     result['usb_audio'] = online
     result['usb_control'] = online
@@ -214,12 +234,20 @@ AT_SEARCHING = {**AT_HEALTHY, 'AT+QNWINFO': '+QNWINFO: No Service', 'AT+QENG="se
                 'AT+QCSQ': '+QCSQ: "NOSERVICE"', 'AT+QCFG="ims"': '+QCFG: "ims",1,0', 'AT+CGACT?': '+CGACT: 1,0\r\n+CGACT: 5,0'}
 
 
-def fake_exchange(command, timeout=3.0):
+AT_SECOND = {**AT_HEALTHY, 'AT+QNWINFO': '+QNWINFO: "FDD LTE","46001","LTE BAND 1",350',
+             'AT+QENG="servingcell"': '+QENG: "servingcell","NOCONN","LTE","FDD",460,01,5A6B701,287,350,1,5,5,7D01,-110,-13,-79,4,21',
+             'AT+QCSQ': '+QCSQ: "LTE",-79,-110,120,-13', 'AT+QSPN': '+QSPN: "CHINA UNICOM","UNICOM","UNICOM",0,"46001"',
+             'AT+QCCID': '+QCCID: 89860112345678905678', 'AT+CGDCONT?': '+CGDCONT: 1,"IPV4V6","3gnet","0.0.0.0",0,0,0,0\r\n+CGDCONT: 5,"IPV4V6","ims","0.0.0.0",0,0,0,0',
+             'AT+QTEMP': '+QTEMP: 41,39,38'}
+
+
+def fake_exchange(command, timeout=3.0, device=None):
     """The spare AT port: canned answers captured from a real EC20 (identifiers replaced)."""
     name = scenario()
     if name == 'offline':
         raise OSError('spare AT port not present')
-    answer = (AT_SEARCHING if name == 'unregistered' else AT_HEALTHY).get(command)
+    first = device in (None, 'quectel0')
+    answer = (AT_SEARCHING if name == 'unregistered' and first else AT_HEALTHY if first else AT_SECOND).get(command)
     if answer is None:
         return '\r\nERROR\r\n'
     # QTEMP really answers without the blank line before OK; that is what trips chan_quectel.
@@ -454,7 +482,7 @@ def host_health():
     now = time.time()
     return {'checked_at': now, 'wwan_present': 1, 'wwan_up': 0, 'firewall_blocked': 1,
             'cron_enabled': 1, 'enabled': 1, 'watchdog_checked_at': now,
-            'watchdog_state': 'healthy'}
+            'watchdog_state': 'healthy', 'modems': {d: {'state': 'healthy', 'checked_at': now} for d in modems.ids()}}
 
 
 def host_health_loop():
@@ -478,6 +506,11 @@ def seed():
     ]
     base = ('[transport-udp]\ntype=transport\nprotocol=udp\nbind=0.0.0.0:5060\nallow_reload=yes\n'
             '[transport-udp6]\ntype=transport\nprotocol=udp\nbind=[::]:5060\nallow_reload=yes\n')
+    # two EC20 on the router's USB ports: the first becomes quectel0, the second waits to be added in the panel
+    fakeusb.plug(DEV / 'hw', '1-4')
+    fakeusb.plug(DEV / 'hw', '1-5')
+    modems.sync()
+    server.sync_quectel()
     (DB / 'panel-pjsip-base.conf').write_text(base)
     (DB / 'panel-extensions.json').write_text(json.dumps(items, ensure_ascii=False))
     (ETC / 'pjsip.conf').write_text(server.render(items))
@@ -527,16 +560,20 @@ def main():
     calls.DATA = DB
     calls.CDR_DB = DEV / 'log' / 'master.db'
     metrics.DATA = DB
+    modems.DATA = DB
     modem.exchange = fake_exchange
-    modem.available = lambda: scenario() != 'offline'
-    esim.LPAC = [sys.executable, str(FIXTURES / 'fake_lpac.py'), '--state', str(DB / 'fake-euicc.json')]
+    modem.available = lambda device=None: scenario() != 'offline'
+    # the first modem holds an eSIM card (fake-euicc.json), every other one an ordinary SIM
+    esim.LPAC = [sys.executable, str(FIXTURES / 'fake_lpac.py'), '--state', str(DB / 'fake-euicc{suffix}.json')]
     server.AUTH = {'username': PANEL_USER, 'password': PANEL_PASSWORD}
     panelapi.SIP.update({'public_host': 'gw.example.com', 'lan_host': '192.168.1.1'})
 
     if args.reset:
         shutil.rmtree(DEV, ignore_errors=True)
+    fakeusb.use(modems, DEV / 'hw')
     if not (DEV / 'seeded').exists():
         seed()
+    modems.sync()
 
     fake = FakeCLI()
     server.cli = fake
@@ -545,13 +582,13 @@ def main():
     panelapi.configure(cli=fake, load=server.load, persist=server.persist, lock=server.LOCK,
                        auth=server.AUTH, change_password=server.change_panel_password,
                        sms=sms, diagnostics=diagnostics, eventlog=eventlog,
-                       modem=modem, calls=calls, metrics=metrics, esim=esim)
+                       modem=modem, calls=calls, metrics=metrics, esim=esim, modems=modems, apply_modems=server.apply_modems)
     sms.AMI_UP = True
     sms.AMI = FakeAMI
     sms._post_bark = fake_post_bark
 
     threading.Thread(target=host_health_loop, daemon=True).start()
-    metrics.start(server.signal_sample)
+    metrics.start(server.signal_samples)
 
     def call_poll():
         while True:

@@ -2,14 +2,15 @@
 
 [![CI](https://github.com/huangxiaotian0319/ec20-panel/actions/workflows/ci.yml/badge.svg)](https://github.com/huangxiaotian0319/ec20-panel/actions/workflows/ci.yml)
 
-把一块 Quectel EC20 4G 模组和一张 SIM 卡变成家里的“固定电话 + 短信收发器”：
+把 Quectel EC20 4G 模组和 SIM 卡变成家里的“固定电话 + 短信收发器”：
 OpenWrt / iStoreOS 路由器上跑 Asterisk，局域网（或 IPv6 远程）的 SIP 软电话用这张卡接打电话，
-网页面板收发短信、看通话记录、管模组。
+网页面板收发短信、看通话记录、管模组。一台路由器可以接多块模组，每块一张卡、一条线路。
 
 > **English summary.** A self-hosted phone and SMS gateway for an OpenWrt router with a Quectel EC20
-> LTE modem: Asterisk + chan_quectel in Docker, SIP extensions that call through the SIM (VoLTE), and a
-> web panel (Vue 3) for SMS conversations, call log, blacklist, cellular details, signal history,
-> eSIM profiles (experimental), a host watchdog and safe update scripts. The UI and the documentation
+> LTE modem (or several): Asterisk + chan_quectel in Docker, SIP extensions that call through the SIM
+> (VoLTE), and a web panel (Vue 3) for SMS conversations, call log, blacklist, cellular details, signal
+> history, eSIM profiles (experimental), several modems with a line per extension, a host watchdog and
+> safe update scripts. The UI and the documentation
 > are in Chinese. The web UI is licensed for noncommercial use only (see [许可](#许可)).
 
 **目录**：[功能](#功能) · [组成](#组成) · [需要什么](#需要什么) · [部署](#部署) · [配置项](#配置项) ·
@@ -22,6 +23,8 @@ OpenWrt / iStoreOS 路由器上跑 Asterisk，局域网（或 IPv6 远程）的 
 | ![通话记录](docs/images/calls-light-desktop.png) | ![蜂窝网络](docs/images/cellular-light-desktop.png) |
 | 短信会话与验证码复制 | eSIM 管理（实验功能） |
 | ![短信](docs/images/sms-code-light-desktop.png) | ![eSIM](docs/images/esim-light-desktop.png) |
+| 多模组管理 | 按模组区分的短信会话 |
+| ![模组](docs/images/modems-light-desktop.png) | ![多模组短信](docs/images/modems-sms-light-desktop.png) |
 
 截图里的号码和短信都是开发模拟数据。更多截图见 `docs/images/`。
 
@@ -40,6 +43,15 @@ OpenWrt / iStoreOS 路由器上跑 Asterisk，局域网（或 IPv6 远程）的 
 - 新短信推送到最多 10 个 Bark 地址，逐地址重试；识别到验证码时，通知里的“复制”就是验证码，
   面板里也有一键复制。
 
+**多模组**（2.3 起）
+- “模组”页列出接在路由器上的模组：新插上的会被检测到，点“添加”即可，不用改配置文件，也不用重启。
+- 模组按所插的 **USB 口**识别，重启或 ttyUSB 序号变化后不会认错；只有一块模组时换 USB 口会自动跟随。
+- 每块模组有自己的短信会话、通话记录、信号历史、事件日志和巡检状态；顶部可以切换当前查看的模组。
+- 来电：每块模组可以指定响铃的分机（默认全部）。外呼：每个分机可以选一条外呼线路，没选的走默认模组。
+- 发短信时选择用哪张卡；回复沿用会话所属的卡。推送通知在有多块模组时会带上模组名。
+- 修复、重启、巡检恢复都只动出问题的那一块，不打断其他模组上的通话。
+- 已知型号：EC20 / EC25（`2c7c:0125`）、SIM7600（`1e0e:9001`，未实测）；其他型号添加时手动选择串口。
+
 **模组**
 - 状态、信号、驻网、IMEI/IMSI（默认打码）。
 - 蜂窝详情：制式、频段、基站/扇区、RSRP/RSRQ/SINR、VoLTE 是否就绪、数据连接是否激活、
@@ -49,23 +61,25 @@ OpenWrt / iStoreOS 路由器上跑 Asterisk，局域网（或 IPv6 远程）的 
 - eSIM（实验功能）：插的是 eUICC 卡时，可查看、切换、下载、删除配置，处理通知。基于 lpac。
 
 **运维**
-- 宿主机巡检（cron 每分钟）：连续三次异常才处理，按“通道重连 → 模组重启 → 容器重启”逐级恢复，
-  有通话时不动；异常和恢复都推送 Bark。面板里有事件日志和 14 天可用率。
-- 蜂窝上网默认关闭并用防火墙阻断：这张卡只用来打电话发短信，不跑流量。
+- 宿主机巡检（cron 每分钟）：逐块模组检查，连续三次异常才处理，按“通道重连 → 模组重启 → 容器重启”
+  逐级恢复，有通话时不动（重启容器要求所有模组都空闲）；异常和恢复都推送 Bark。面板里有事件日志和
+  14 天可用率。
+- 蜂窝上网默认关闭并用防火墙阻断（所有 `wwan*` 接口）：卡只用来打电话发短信，不跑流量。
 - 登录页 + 会话 Cookie + CSRF + 登录限速；面板只经 nginx 的 HTTPS 提供，后端只听 127.0.0.1。
 
 ## 组成
 
 ```
-手机/电脑上的 SIP 软电话 ──UDP 5060──▶ Asterisk (PJSIP) ──chan_quectel──▶ EC20 ──▶ 运营商
+手机/电脑上的 SIP 软电话 ──UDP 5060──▶ Asterisk (PJSIP) ──chan_quectel──▶ 模组 quectel0, quectel1 … ──▶ 运营商
 浏览器 ──HTTPS 18080──▶ nginx ──▶ 面板后端 127.0.0.1:18081 ──▶ Asterisk CLI / AMI
-                                              └─ 备用 AT 口 ttyUSB3（只读查询、lpac）
-宿主机 cron ──每分钟──▶ watchdog.sh（巡检、自动恢复、Bark 告警）
+                                              ├─ /dev/ec20/<模组>-data / -audio（驱动使用的 AT 口和音频口）
+                                              └─ /dev/ec20/<模组>-side（备用 AT 口：只读查询、lpac）
+宿主机 cron ──每分钟──▶ watchdog.sh（逐块模组巡检、自动恢复、Bark 告警）
 ```
 
 | 目录 | 内容 |
 |---|---|
-| `backend/` | 面板后端，Python 3 标准库：`server.py` 启动与配置生成，`panelapi.py` HTTP 接口，`sms.py` 短信，`calls.py` 通话记录/黑名单，`modem.py` 备用 AT 口，`metrics.py` 信号历史，`esim.py` eSIM，`diagnostics.py` / `eventlog.py` 修复与事件日志，`dev_server.py` 本地模拟器 |
+| `backend/` | 面板后端，Python 3 标准库：`server.py` 启动与配置生成，`panelapi.py` HTTP 接口，`sms.py` 短信，`calls.py` 通话记录/黑名单，`modems.py` 模组列表、USB 识别和设备节点，`modem.py` 备用 AT 口，`metrics.py` 信号历史，`esim.py` eSIM，`diagnostics.py` / `eventlog.py` 修复与事件日志，`dev_server.py` 本地模拟器 |
 | `web/` | 前端，Vue 3 + Vite + TypeScript + Tailwind + Element Plus |
 | `config/` | Asterisk 配置模板 |
 | `watchdog/` | 宿主机巡检脚本，见 `watchdog/README.md` |
@@ -76,8 +90,9 @@ OpenWrt / iStoreOS 路由器上跑 Asterisk，局域网（或 IPv6 远程）的 
 
 - x86_64 的 OpenWrt / iStoreOS 路由器（开发和实测环境：iStoreOS 25.12，x86/64），装有 Docker 和
   compose 插件，系统盘剩余 1 GB 以上。其他架构没有试过。
-- Quectel EC20（或同系列 EC25 等 USB ID `2c7c:0125` 的模组），插着能打电话的 SIM 卡。
-  路由器上应出现 `/dev/ttyUSB0`–`ttyUSB3`：`ttyUSB1` 音频、`ttyUSB2` AT、`ttyUSB3` 备用 AT。
+- 一块或多块 Quectel EC20（或同系列 EC25 等 USB ID `2c7c:0125` 的模组），各插一张能打电话的 SIM 卡。
+  每块模组在路由器上出现四个串口（`/dev/ttyUSB*`，需要 `kmod-usb-serial-option`）；哪个是哪个由面板
+  按 USB 接口号识别，不需要配置。多块模组请用带供电的 USB 口或集线器。
 - 运营商和卡支持 VoLTE（实测：中国移动）。
 - 一个指向路由器的域名（内网 DNS 记录或 hosts 条目即可），面板按这个名字访问。
 - 自己电脑上有 Node.js 20+（构建前端）和 ssh。
@@ -90,7 +105,7 @@ OpenWrt / iStoreOS 路由器上跑 Asterisk，局域网（或 IPv6 远程）的 
 
 ```sh
 git clone <本仓库> && cd <目录>
-cp .env.example .env        # 按注释改：面板域名、路由器 LAN 地址和网段、串口
+cp .env.example .env        # 按注释改：面板域名、路由器 LAN 地址和网段
 sh deploy/push.sh root@192.168.1.1 install
 ```
 
@@ -100,7 +115,7 @@ sh deploy/push.sh root@192.168.1.1 install
 2. 生成一张自签名证书（10 年）。换成正式证书：替换 `panel-public/tls/` 下的 `fullchain.pem` 和
    `privkey.pem`，把 `.env` 里的 `EC20_TLS_SELF_SIGNED` 清空，再 `docker exec ec20-panel-https nginx -s reload`。
 3. 构建两个镜像：Asterisk + chan_quectel（从源码编译，首次几分钟），以及面板镜像。
-4. 关闭并阻断模组的蜂窝上网（防火墙区域 `ec20_block`、热插拔脚本）。不想要这一步：
+4. 关闭并阻断模组的蜂窝上网（防火墙区域 `ec20_block` 覆盖所有 `wwan*` 接口、热插拔脚本）。不想要这一步：
    `EC20_KEEP_CELLULAR_DATA=1`。
 5. 启动容器，加入每分钟一次的巡检 cron，运行只读验证。
 
@@ -111,6 +126,8 @@ sh deploy/push.sh root@192.168.1.1 install
 - 软电话（Linphone、Zoiper 等）：服务器填路由器 LAN 地址，端口 5060，传输 UDP，
   账号是分机号，密码在面板“分机 → 连接参数”里。拨 600 做回声测试。
 - “设置”里填 Bark 地址后，短信、未接来电和巡检告警才会推送到手机。
+- 再接一块模组：插上后打开“模组”页，在“检测到的模组”里点“添加”，起个名字，选它来电时响铃的分机；
+  要让某个分机用它外呼，在“分机 → 编辑”里选外呼线路。
 
 要从公网（IPv6）访问面板或注册软电话，需要自己在防火墙放行 TCP 18080、UDP 5060 和 UDP 10000–10019。
 SIP 端口暴露在公网会被扫描，分机密码请保持足够长。
@@ -128,9 +145,9 @@ SIP 端口暴露在公网会被扫描，分机密码请保持足够长。
 | `EC20_WAN_IFACE` | 取公网 IPv6 地址的 WAN 接口（远程软电话用），不用可保持默认 | `pppoe-wan` |
 | `EC20_DNS` | 容器使用的 DNS，一般填路由器自己 | `192.168.1.1` |
 | `EC20_TLS_SELF_SIGNED` | 使用安装脚本生成的自签名证书时为 `1`，换正式证书后清空 | `1` |
-| `EC20_AUDIO_TTY` / `EC20_DATA_TTY` / `EC20_SIDE_TTY` | 模组的音频口、AT 口、备用 AT 口 | `/dev/ttyUSB1` `/dev/ttyUSB2` `/dev/ttyUSB3` |
 
-分机、Bark 地址、黑名单、来电通知开关都在面板里设置，保存在 `data/` 下。
+模组、分机、Bark 地址、黑名单、来电通知开关都在面板里设置，保存在 `data/` 下。2.2 及更早版本的
+`EC20_AUDIO_TTY` / `EC20_DATA_TTY` / `EC20_SIDE_TTY` 不再使用，留在 `.env` 里也没有影响。
 
 ## 更新与回滚
 
@@ -139,16 +156,27 @@ git pull
 sh deploy/push.sh root@192.168.1.1 update
 ```
 
-更新脚本（路由器上的 `update.sh`）在切换前会：在生产镜像里跑全部后端测试；构建候选镜像；在一次性容器里
-用真实的 Asterisk 自检（短信交接、CDR、黑名单拨号方案，见 `deploy/selftest.sh`）；确认没有通话和
-模组任务。切换会重启电话容器几秒钟。新后端起不来会自动换回旧的。
+更新脚本（路由器上的 `update.sh`）在切换前会：在生产镜像里跑全部后端和巡检测试；构建候选镜像；在一次性
+容器里用真实的 Asterisk 自检（短信交接、CDR、黑名单、双模组的来电归属和按线路外呼，见
+`deploy/selftest.sh`）；确认没有通话和模组任务。切换会重启电话容器几秒钟。新后端起不来，或者切换前就绪的
+模组在 150 秒内没有重新就绪，会自动换回旧的。
 
-- 回到上一版后端：`/opt/asterisk-ec20-lan/update.sh --rollback`
+- 回到上一版后端（连同它的模组配置和巡检脚本）：`/opt/asterisk-ec20-lan/update.sh --rollback`
 - 只换界面（不重启任何东西）：`/opt/asterisk-ec20-lan/update-ui.sh <含 www/ 的目录>`
 - 只读验证：`docker exec asterisk-ec20-lan python3 /var/lib/asterisk/db/verify-panel.py`
 
-数据都在 `/opt/asterisk-ec20-lan/data`（短信、分机、设置、事件日志）和 `log/master.db`（通话记录），
-更新和回滚都不动它们。备份这两个目录即可。
+数据都在 `/opt/asterisk-ec20-lan/data`（短信、分机、模组列表、设置、事件日志）和 `log/master.db`
+（通话记录），更新和回滚都不动它们。备份这两个目录即可。
+
+**从 2.2 升级到 2.3**：原来的模组自动成为“模组 1”（`quectel0`），短信、通话记录和信号历史都归到它名下，
+行为不变。电话容器访问串口的方式变了（见[安全](#安全)），`.env` 里的串口变量不再需要。已有安装的防火墙
+区域只覆盖 `wwan0`，更新脚本不会改防火墙；**接第二块模组之前**请执行一次：
+
+```sh
+uci set firewall.ec20_block.device='wwan+' && uci commit firewall && /etc/init.d/firewall reload
+```
+
+没有执行时，巡检仍会把新模组的 `wwan1` 关掉，面板的“蜂窝上网”一项会显示“需要检查”。
 
 ## 安全
 
@@ -157,7 +185,11 @@ sh deploy/push.sh root@192.168.1.1 update
 - 登录用会话 Cookie（`HttpOnly`、`Secure`、`SameSite=Strict`），所有修改类请求要求 CSRF 令牌并校验来源；
   同一 IP 10 分钟内输错 5 次密码会被锁定 10 分钟。
 - IMEI、IMSI、ICCID、EID 默认打码；分机密码只在打开“连接参数”时读取；原始 Asterisk 输出按需查看。
-- 电话容器去掉了全部 Linux capabilities，只映射模组的三个串口。
+- 电话容器去掉了全部 Linux capabilities，只留一项 `MKNOD`：后端按模组所在的 USB 口在容器内的
+  `/dev/ec20/` 下创建设备节点，这样模组重新枚举或新插入时不用重启容器。容器的设备规则
+  （`device_cgroup_rules: c 188:* rwm`）把它能打开的设备限定为 USB 串口（主设备号 188），其他设备
+  即使建了节点也打不开；更新脚本每次都会验证这一点。代价是容器能访问路由器上**所有** USB 串口设备
+  （2.2 只能访问写在 `.env` 里的三个）；后端只会打开已配置模组的串口。
 - 密钥（面板密码、AMI 密钥、Bark 地址）只保存在路由器的 `data/` 和 `config/` 里，权限仅 root 可读，
   不在仓库中。
 - 模组的蜂窝上网默认关闭并阻断，避免这张卡被当成上网出口产生流量费。
@@ -168,26 +200,32 @@ sh deploy/push.sh root@192.168.1.1 update
 |---|---|
 | 浏览器打不开面板 | 是否用 `EC20_PUBLIC_HOST` 的名字访问（用 IP 会被拒绝）；`docker ps` 里 `ec20-panel-https` 是否在运行；自签名证书需要在浏览器里点一次“继续访问” |
 | 面板显示“未连接”或接口报错 | `docker logs --tail 50 asterisk-ec20-lan`；`curl http://127.0.0.1:18081/api/session` 应返回 JSON |
-| 容器启动失败，提示找不到 `/dev/ttyUSBx` | 模组没插好或串口号变了：`ls /dev/ttyUSB*`，必要时改 `.env` 里的 `EC20_*_TTY` |
+| “模组”页提示“没有检测到模组” | 模组没插好或没上电：路由器上 `ls /sys/bus/usb-serial/devices/` 应有它的四个 ttyUSB；是否装了 `kmod-usb-serial-option` |
+| “模组”页提示“无法访问它的串口” | `compose.yaml` 是否是 2.3 的（有 `cap_add: [MKNOD]` 和 `device_cgroup_rules`）；未知型号是否选对了 AT 口和音频口 |
+| 换了 USB 口后模组不工作 | 多块模组时不会自动跟随：在“模组”页移除旧的那条，再从“检测到的模组”里添加 |
 | 模组状态一直不是“空闲就绪” | 面板“设备 → 原始输出”；SIM 是否插好、是否欠费；`logread -e ec20-watchdog` 看巡检做了什么 |
 | 能注册分机但打不出电话 | SIM 是否开通 VoLTE（“设备 → 蜂窝网络”里看 VoLTE 是否就绪）；拨 600 回声测试确认软电话音频正常 |
 | 通话没有声音 | 软电话和路由器之间 UDP 10000–10019 是否放行；远程使用需要 IPv6 且防火墙放行 |
 | 收不到短信推送 | “设置”里 Bark 地址是否启用，点“测试”；短信本身是否已出现在面板里 |
-| 蜂窝详情、eSIM 显示不可用 | 备用 AT 口（`EC20_SIDE_TTY`）是否存在并映射进了容器 |
+| 蜂窝详情、eSIM 显示不可用 | “模组 → 编辑 → 串口”里是否选了备用 AT 口；有的型号没有这个口 |
+| “蜂窝上网”显示“需要检查” | 有 `wwan` 接口没被防火墙区域覆盖（常见于升级后接了第二块模组），见[更新与回滚](#更新与回滚)里的 `uci` 命令 |
 | 更新脚本中止 | 它在切换前中止不会影响线上；按输出提示处理。通话中会拒绝执行，稍后重试 |
 
 巡检的状态和日志见 `watchdog/README.md`。
 
 ## 已知限制
 
-- 只管理一个模组（`quectel0`）。多模组需要改动后端、巡检和拨号方案，目前没有做。
+- 多模组只在**一块真实模组**加模拟器上验证过：双模组的拨号方案、来电和短信归属、驱动的增删设备用
+  真实的 Asterisk 在隔离容器里测过，界面用模拟的两块模组测过，但没有同时接两块真实模组跑过。
+- 最多 8 块模组。模组按 USB 口绑定：多块模组时把其中一块换到别的 USB 口，需要在面板里重新添加。
+- 黑名单对所有模组生效，不能按模组分别设置。
 - 一张卡同一时间只能有一路通话。
 - eSIM 页面没有在真实 eUICC 上验证过；普通 SIM 卡下只会显示“没有检测到 eSIM 卡”。
 - 送达报告取决于运营商：模组确认发出后，如果 24 小时内没有送达报告，状态保持“已发出”并注明。
 - 蜂窝详情目前只解析 LTE 小区；2G/3G 下只显示制式和状态。
 - 界面和时间按中文、北京时间设计。
 - chan_quectel 的命令队列不能用来发自定义 AT 查询（EC20 的 `AT+QTEMP` 应答格式会让它超时并重连模组），
-  所以查询都走备用 AT 口；没有映射备用口时，蜂窝详情和 eSIM 不可用，其余功能照常。
+  所以查询都走备用 AT 口；模组没有备用口时，蜂窝详情和 eSIM 不可用，其余功能照常。
 
 ## 开发
 
@@ -196,17 +234,18 @@ python3 backend/dev_server.py --reset     # 模拟硬件的后端 :18081，账�
 cd web && npm ci && npm run dev           # 前端
 ```
 
-场景文件 `backend/.devdata/scenario`：`healthy`、`call`、`unregistered`、`offline`。
+场景文件 `backend/.devdata/scenario`：`healthy`、`call`、`unregistered`、`offline`（描述第一块模组）。
+模拟器里有两块 EC20：第一块已配置，第二块在“模组”页等待添加。
 
 ```sh
-python3 backend/tests/test_panelapi.py && python3 backend/tests/test_features.py \
-  && python3 backend/tests/test_diagnostics.py && python3 backend/tests/test_eventlog.py
+for t in panelapi features modems diagnostics eventlog watchdog; do python3 backend/tests/test_$t.py || break; done
 cd web && npm run typecheck && npm run lint && npm run test && npm run build
-# 浏览器端到端（需要上面的 dev_server 和 npm run preview）
-node scripts/e2e.mjs && node scripts/e2e-features.mjs
+# 浏览器端到端（需要上面的 dev_server 和 npm run preview；每个脚本前用 --reset 重启 dev_server）
+node scripts/e2e.mjs; node scripts/e2e-features.mjs; node scripts/e2e-modems.mjs
 ```
 
-`e2e*.mjs` 会增删分机、发短信、重启模组，只能对模拟器运行。对真实路由器用只读的
+`test_watchdog.py` 用替身的 docker、date 等命令驱动真实的 `watchdog/*.sh`。
+`e2e*.mjs` 会增删分机和模组、发短信、重启模组，只能对模拟器运行。对真实路由器用只读的
 `web/scripts/prod-smoke.mjs`。
 
 ## 许可
