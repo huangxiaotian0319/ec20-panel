@@ -424,3 +424,40 @@ describe('several modems', () => {
     expect(derivePill({ ...healthy, active_channels: 2 }, '').text).toBe('通话中')
   })
 })
+
+import { operatorName, registrationText, operatorStatusLabel, selectionText, restrictions } from '../src/utils/network'
+
+describe('network selection texts', () => {
+  it('operator names', () => {
+    expect(operatorName('46000', 'CHINA MOBILE')).toBe('中国移动')
+    expect(operatorName('46011', 'CHN-CT')).toBe('中国电信')
+    expect(operatorName('26001', 'Plus')).toBe('Plus')
+    expect(operatorName('26001', '')).toBe('26001')
+    expect(operatorName(null, '46001')).toBe('中国联通')
+    expect(operatorName(null, null)).toBe('—')
+  })
+  it('registration and operator status', () => {
+    expect(registrationText('home')).toEqual({ text: '已注册', tone: 'ok' })
+    expect(registrationText('roaming').tone).toBe('ok')
+    expect(registrationText('searching').tone).toBe('warn')
+    expect(registrationText('denied')).toEqual({ text: '被网络拒绝', tone: 'bad' })
+    expect(registrationText(null)).toEqual({ text: '读取不到', tone: 'off' })
+    expect(operatorStatusLabel('current').text).toBe('当前')
+    expect(operatorStatusLabel('forbidden').type).toBe('danger')
+    expect(operatorStatusLabel('x').text).toBe('未知')
+  })
+  it('selection in one line', () => {
+    expect(selectionText({ mode: 'auto', operator: 'CHINA MOBILE', act: '4G' })).toBe('自动选择 · CHINA MOBILE 4G')
+    expect(selectionText({ mode: 'auto', operator: null })).toBe('自动选择 · 还没有驻网')
+    expect(selectionText({ mode: 'manual', operator: '46001', act: '4G' })).toBe('手动 · 中国联通 4G')
+    expect(selectionText({ mode: 'manual', operator: '26001' })).toBe('手动 · 26001')
+    expect(selectionText({ mode: 'off' })).toBe('已注销（模组不驻网）')
+    expect(selectionText({})).toBe('读取不到')
+  })
+  it('restrictions that stay in the modem', () => {
+    expect(restrictions({ mode: 'auto', rat: 'auto', roaming: 'auto' })).toEqual([])
+    expect(restrictions({ mode: 'auto', rat: null, roaming: null })).toEqual([])
+    expect(restrictions({ mode: 'manual', rat: '4g', roaming: 'off' })).toEqual(['运营商固定为手动选择', '网络制式限制为仅 4G', '禁止漫游'])
+    expect(restrictions({ mode: 'off', roaming: 'on' })).toEqual(['模组已从网络注销'])
+  })
+})

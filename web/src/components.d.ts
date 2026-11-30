@@ -11,6 +11,7 @@ export {}
 /* prettier-ignore */
 declare module 'vue' {
   export interface GlobalComponents {
+    AtConsole: typeof import('./components/AtConsole.vue')['default']
     CellularCard: typeof import('./components/CellularCard.vue')['default']
     ElAside: typeof import('element-plus/es')['ElAside']
     ElButton: typeof import('element-plus/es')['ElButton']
@@ -46,6 +47,7 @@ declare module 'vue' {
     LoadingScreen: typeof import('./components/LoadingScreen.vue')['default']
     ModemFilter: typeof import('./components/ModemFilter.vue')['default']
     ModemTag: typeof import('./components/ModemTag.vue')['default']
+    NetworkCard: typeof import('./components/NetworkCard.vue')['default']
     PageHeader: typeof import('./components/PageHeader.vue')['default']
     RefreshButton: typeof import('./components/RefreshButton.vue')['default']
     RepairPanel: typeof import('./components/RepairPanel.vue')['default']

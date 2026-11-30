@@ -7,8 +7,10 @@ User-facing description, install and update: README.md. Installed under /opt/ast
 - `backend/` Python 3.12 stdlib only (runs inside the `asterisk-ec20-lan` container).
   - `panelapi.py` HTTP API (contract: `docs/API.md`); `server.py` startup, generated Asterisk config and dialplan.
   - `sms.py`, `diagnostics.py`, `eventlog.py`: live SMS/repair/journal code. Change them only when that is the task.
-  - `calls.py` call log from CDR, call notifications, blacklist; `modem.py` read-only queries on the spare AT
-    port; `metrics.py` signal history; `esim.py` lpac wrapper.
+  - `calls.py` call log from CDR, call notifications, blacklist; `metrics.py` signal history; `esim.py` lpac wrapper.
+  - `modem.py` everything on the spare AT port: read-only status queries, network selection and the data
+    session (background jobs, one per modem, holding the repair lock), the AT console (`check()` decides
+    what it sends; `REFUSED` lists what it never sends).
   - `modems.py` the modems the gateway manages: registry (`data/panel-modems.json`), USB discovery from sysfs,
     device nodes under `/dev/ec20`. Modem ids are `quectel0`…`quectel9`; everything per modem takes a
     `device` argument and defaults to the default modem, so a single-modem gateway behaves as before 2.3.
@@ -25,6 +27,11 @@ User-facing description, install and update: README.md. Installed under /opt/ast
   driver time out and reconnect the modem (about 10 s without phone service). Use `modem.py` (spare AT port).
 - Anything that touches the dialplan or Asterisk modules must pass `deploy/selftest.sh` (real Asterisk in a
   throwaway container); `deploy/update.sh` enforces it.
+- The data switch (`modem.start_data`) only opens the modem's own data session. It must never bring a wwan
+  interface up or touch the firewall: the router does not use cellular data.
+- Anything that takes the modem off its network on purpose (scan, operator selection) goes through `modem._start`:
+  it needs the modem idle (`Handler.quiet`) and holds `data/ec20-repair.lock` so the watchdog does not "recover" it.
+  Such operations outlast nginx's 60 s proxy timeout, hence jobs polled through `GET /api/network`.
 - Keep cellular data off (every wwan interface down, firewall block) and never bypass the watchdog's call/SMS
   activity checks. Recovery of one modem must not touch another: channel/modem stages need that modem idle,
   a container restart needs every modem idle.

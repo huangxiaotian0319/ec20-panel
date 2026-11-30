@@ -405,6 +405,7 @@ Read-only queries on the modem's spare AT port (never the port chan_quectel uses
  "scan_mode": "自动", "temperature": 35, "firmware": "EC20CEFAGR08A03M4G", "errors": []}
 ```
 `network` is null without service; `iccid` is sensitive (mask by default). `errors` lists queries that failed.
+While a network job or lpac holds the port the last reading is returned with `"busy": true`.
 
 ### GET /api/signal?hours=24
 One sample a minute is stored for 30 days; `hours` 1–720. Returns at most 240 averaged buckets:
@@ -413,9 +414,62 @@ One sample a minute is stored for 30 days; `hours` 1–720. Returns at most 240 
 `dbm` is the driver's RSSI; `rsrp`/`rsrq`/`sinr` need the spare AT port. A bucket is `registered` only if
 every sample in it was.
 
+## Network selection, data session and AT console (2.4)
+
+All of it goes through the spare AT port. The three POST routes of the network selection are refused with
+`409` unless the modem is idle and that is known (no call, no SMS task, no queued command). They start one
+background job per modem and answer `202` with the same object as `GET /api/network`; the job holds the
+repair lock, so the watchdog and a manual repair wait for it.
+
+### GET /api/network[?fresh=1]   (poll every 3 s while `job.state` is `running`)
+`{"available": false, "reason": "…"}` without a spare AT port. Otherwise:
+```json
+{"available": true, "device": "quectel0", "checked_at": 1796055370.9,
+ "mode": "auto", "operator": "CHINA MOBILE", "act": "4G", "rat": "auto", "roaming": "auto",
+ "registration": {"lte": "home", "cs": "home"},
+ "data": {"cid": 1, "apn": "cmnet", "active": false},
+ "job": {"kind": "scan", "state": "done", "message": "扫描完成，找到 4 个网络", "started_at": …, "finished_at": …},
+ "scan": {"scanned_at": …, "operators": [{"plmn": "46000", "name": "CHINA MOBILE", "status": "current", "act": 7, "rat": "4G"}]}}
+```
+- `mode`: `auto` | `manual` | `off` (deregistered) | `other`; `operator` is a name or, when selected by hand, the PLMN.
+- `rat`: `auto` | `4g` | `3g` | `2g`; `roaming`: `auto` | `on` | `off`. A value the modem did not report is `null`.
+- `registration.lte` / `.cs`: `home` | `roaming` | `searching` | `denied` | `idle` | `unknown` | `null`.
+- `data`: the first context that is neither IMS nor SOS; `null` when it cannot be read (no SIM).
+- `job`: the running or last job (`kind` `scan` | `select` | `data`, `state` `running` | `done` | `failed`), or `null`.
+  `scan`: the last scan since the backend started, or `null`. `status`: `current` | `available` | `forbidden` | `unknown`.
+- While a job runs the settings are the ones read before it; they are read again when it ends.
+
+### POST /api/network/scan
+`{}`. Runs `AT+COPS=?`: one to three minutes, during which the modem is off its network.
+On an EC20 the main AT port does not answer either meanwhile: chan_quectel loses the modem and reconnects within
+30 s after the scan (the same holds for `AT+COPS=…` of a selection).
+
+### POST /api/network/select
+Any of `{"operator": "auto" | "<PLMN>", "act": 0|2|7, "rat": "auto"|"4g"|"3g"|"2g", "roaming": "auto"|"on"|"off"}`
+(`act` only with a PLMN: 0 2G, 2 3G, 7 4G). Written to the modem and kept across restarts. An operator the
+modem cannot register on is not kept: the job fails and the modem is set back to automatic selection.
+`{"operator": "auto", "rat": "auto", "roaming": "auto"}` removes every restriction.
+
+### POST /api/network/data
+`{"enabled": true|false}`. Opens or closes the modem's own data session (`AT+CGACT` on `data.cid`). The
+router's wwan interface stays down and firewalled either way: nothing on the router or the LAN can use the
+session. Not stored: after a restart the modem and the network decide again.
+
+### POST /api/modem/at
+`{"command": "AT+CSQ", "timeout": 10}` (`timeout` 1–45 s, default 10) →
+`{"command": "AT+CSQ", "lines": ["+CSQ: 25,99", "OK"], "ok": true, "ms": 41}`; `ok` is false when the last
+line is not `OK`. Nothing is logged or stored by the server.
+- `400` for anything that is not one `AT+…` command (`AT`, `ATI`, `AT&V` are also accepted; no `;` chains), for the
+  commands in `modem.REFUSED` (power off, firmware download, factory reset, IMEI and NV writes, SIM locks,
+  `AT+CMGS`/`AT+CMGW`/`AT+CGDATA`), for writes of `AT+QCFG="usbnet"|"usbcfg"`, and for `AT+COPS` other than `AT+COPS?`
+  (use the network selection).
+- `409` when the modem is not idle (or that is unknown) and the command is not a plain query ending in `?`;
+  `409` when the modem does not answer in time or the port is busy.
+
 ## eSIM (experimental)
 
-lpac on the spare AT port. Not verified against a real eUICC.
+lpac on the spare AT port. Reading (chip, profiles, notifications) has been seen working on one real removable
+eUICC in an EC20; enabling, disabling, downloading and deleting are only tested against the simulator.
 
 ### GET /api/esim[?fresh=1]
 `{"supported": false, "reason": "…"}` (no lpac or no spare port), or
@@ -432,6 +486,7 @@ lpac on the spare AT port. Not verified against a real eUICC.
 - notifications: `{"action": "process"|"remove", "seq": 217}`; without `seq` all of them. `process` sends
   the notification to the operator and removes it.
 `409 {"error": "…"}` when the eUICC refuses, and always during a call or while the call state is unknown.
+Both eSIM routes also answer `409` while a network job of that modem is running (lpac shares the port).
 After enable/disable the modem must be restarted (`/api/modem/reboot`) to register with the new profile.
 
 ## Bark push targets

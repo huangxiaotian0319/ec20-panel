@@ -110,6 +110,13 @@ try {
     if (s.dbm != null) note(await bodyHas(`${s.dbm} dBm`), 'device page shows the signal reading from the API')
   }
   await shot('device')
+  await page.locator('.el-tabs__item', { hasText: '蜂窝网络' }).click(); await page.waitForTimeout(2500)
+  const network = await api('/network')
+  note(network.status === 200 && await page.locator('[data-testid="network-card"]').count() === 1 && await bodyHas('网络选择'), 'network selection card renders')
+  if (network.body?.available) console.log(`     operator mode=${network.body.mode} rat=${network.body.rat} roaming=${network.body.roaming} lte=${network.body.registration?.lte} cs=${network.body.registration?.cs} data=${network.body.data?.active} job=${network.body.job?.state || 'none'}`)
+  await shot('network')
+  await page.locator('.el-tabs__item', { hasText: '串口调试' }).click(); await page.waitForTimeout(600)
+  note(await page.locator('[data-testid="at-console"]').count() === 1 && await page.locator('.at-entry').count() === 0, 'AT console renders (no command is sent)')
 
   await visit('/modems')
   const modems = await api('/modems')

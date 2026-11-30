@@ -80,7 +80,7 @@ const notify = (action: string, seq?: number) => act('n' + (seq ?? 'all'), '/esi
         <el-button @click="load(true)" :loading="loading"><el-icon class="mr-1"><Refresh /></el-icon>刷新</el-button>
       </template>
     </PageHeader>
-    <div class="ui-panel-muted p-3 mb-4 text-sm text-amber-700 dark:text-amber-300">实验功能：按 lpac 的文档和模拟器开发，还没有在真实的 eSIM 卡上验证过。切换或删除配置会改变 SIM 卡号码，请确认后再操作。</div>
+    <div class="ui-panel-muted p-3 mb-4 text-sm text-amber-700 dark:text-amber-300">实验功能：读取卡内信息已在真实的 eSIM 卡上跑通；启用、停用、下载、删除只在模拟器上测过。切换或删除配置会改变 SIM 卡号码，请确认后再操作。</div>
     <div v-if="err" class="mb-4"><ErrorState :message="err" @retry="load(true)" /></div>
     <ListSkeleton v-if="loading && !data" />
     <template v-else-if="data">

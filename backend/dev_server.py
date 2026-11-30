@@ -241,15 +241,59 @@ AT_SECOND = {**AT_HEALTHY, 'AT+QNWINFO': '+QNWINFO: "FDD LTE","46001","LTE BAND 
              'AT+QTEMP': '+QTEMP: 41,39,38'}
 
 
+NETWORKS = '+COPS: (2,"CHINA MOBILE","CMCC","46000",7),(1,"CHN-UNICOM","UNICOM","46001",7),(3,"CHN-CT","CT","46011",7),(1,"CHINA MOBILE","CMCC","46000",0),,(0-4),(0-2)'
+NAMES = {'46000': 'CHINA MOBILE', '46001': 'CHN-UNICOM'}
+network_state = {}    # per modem: what the network selection and the data switch wrote
+
+
+def fake_network(command, device, searching):
+    """The settings the panel writes through the spare port. Returns None for a command that is not one of them."""
+    first = device in (None, 'quectel0')
+    state = network_state.setdefault(device or 'quectel0', {'plmn': None, 'act': 7, 'scan': 0, 'roam': 255, 'data': False})
+    if command == 'AT+COPS=?':
+        time.sleep(4)          # a real scan takes one to three minutes
+        return NETWORKS
+    if command == 'AT+COPS=0':
+        state['plmn'] = None
+        return ''
+    chosen = re.fullmatch(r'AT\+COPS=1,2,"(\d+)"(?:,(\d))?', command)
+    if chosen:
+        time.sleep(1.5)
+        if chosen[1] not in NAMES:    # China Telecom refuses this card
+            return '+CME ERROR: 30'
+        state.update(plmn=chosen[1], act=int(chosen[2] or 7))
+        return ''
+    written = re.fullmatch(r'AT\+QCFG="(nwscanmode|roamservice)",(\d+),1', command)
+    if written:
+        state['scan' if written[1] == 'nwscanmode' else 'roam'] = int(written[2])
+        return ''
+    session = re.fullmatch(r'AT\+CGACT=([01]),1', command)
+    if session:
+        if searching:
+            return '+CME ERROR: 30'
+        state['data'] = session[1] == '1'
+        return ''
+    if command == 'AT+COPS?':
+        if searching:
+            return '+COPS: %d' % bool(state['plmn'])
+        return '+COPS: 1,2,"%s",%d' % (state['plmn'], state['act']) if state['plmn'] else '+COPS: 0,0,"%s",7' % ('CHINA MOBILE' if first else 'CHN-UNICOM')
+    return {'AT+CEREG?': '+CEREG: 0,%d' % (2 if searching else 1), 'AT+CREG?': '+CREG: 2,%d' % (2 if searching else 1),
+            'AT+QCFG="nwscanmode"': '+QCFG: "nwscanmode",%d' % state['scan'], 'AT+QCFG="roamservice"': '+QCFG: "roamservice",%d' % state['roam'],
+            'AT+CGACT?': '+CGACT: 1,%d\r\n+CGACT: 5,%d' % (state['data'], not searching),
+            'AT': '', 'ATI': 'Quectel\r\nEC20F\r\nRevision: EC20CEFAGR08A03M4G', 'AT+CSQ': '+CSQ: 99,99' if searching else '+CSQ: 25,99'}.get(command)
+
+
 def fake_exchange(command, timeout=3.0, device=None):
     """The spare AT port: canned answers captured from a real EC20 (identifiers replaced)."""
     name = scenario()
     if name == 'offline':
         raise OSError('spare AT port not present')
     first = device in (None, 'quectel0')
-    answer = (AT_SEARCHING if name == 'unregistered' and first else AT_HEALTHY if first else AT_SECOND).get(command)
+    answer = fake_network(command, device, name == 'unregistered' and first)
     if answer is None:
-        return '\r\nERROR\r\n'
+        answer = (AT_SEARCHING if name == 'unregistered' and first else AT_HEALTHY if first else AT_SECOND).get(command)
+    if answer is None or answer.startswith('+CME'):
+        return '\r\n' + (answer or 'ERROR') + '\r\n'
     # QTEMP really answers without the blank line before OK; that is what trips chan_quectel.
     return '\r\n' + answer + ('\r\nOK\r\n' if command == 'AT+QTEMP' else '\r\n\r\nOK\r\n')
 

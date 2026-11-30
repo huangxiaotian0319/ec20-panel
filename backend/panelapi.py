@@ -18,7 +18,7 @@ import time
 from http.server import BaseHTTPRequestHandler
 from urllib.parse import parse_qs, urlsplit
 
-VERSION = '2.3.0'
+VERSION = '2.4.0'
 DEV = os.environ.get('EC20_PANEL_DEV') == '1'
 SIP = {
     'public_host': os.environ.get('EC20_PUBLIC_HOST', ''),
@@ -630,6 +630,7 @@ class Handler(BaseHTTPRequestHandler):
         '/api/calls': ('get_calls', '通话记录读取失败，请稍后重试'),
         '/api/blacklist': ('get_blacklist', '黑名单读取失败，请稍后重试'),
         '/api/cellular': ('get_cellular', '蜂窝网络信息读取失败，请稍后重试'),
+        '/api/network': ('get_network', '网络设置读取失败，请稍后重试'),
         '/api/signal': ('get_signal', '信号历史读取失败，请稍后重试'),
         '/api/esim': ('get_esim', 'eSIM 信息读取失败，请稍后重试'),
         '/api/bark': ('get_bark', 'Bark 配置读取失败，请稍后重试'),
@@ -653,6 +654,10 @@ class Handler(BaseHTTPRequestHandler):
         '/api/calls/delete': 'post_calls_delete',
         '/api/blacklist/add': 'post_blacklist',
         '/api/blacklist/delete': 'post_blacklist',
+        '/api/network/scan': 'post_network',
+        '/api/network/select': 'post_network',
+        '/api/network/data': 'post_network',
+        '/api/modem/at': 'post_at',
         '/api/esim/profile': 'post_esim',
         '/api/esim/download': 'post_esim',
         '/api/esim/notifications': 'post_esim',
@@ -756,11 +761,18 @@ class Handler(BaseHTTPRequestHandler):
     def get_cellular(self, query):
         self.send_json(200, CTX.modem.cellular(fresh=query.get('fresh', ['0'])[0] == '1', device=self.device(query)))
 
+    def get_network(self, query):
+        self.send_json(200, CTX.modem.network(fresh=query.get('fresh', ['0'])[0] == '1', device=self.device(query)))
+
     def get_signal(self, query):
         self.send_json(200, CTX.metrics.series(_number(query, 'hours', 24), device=self.device(query)))
 
     def get_esim(self, query):
-        self.send_json(200, CTX.esim.status(fresh=query.get('fresh', ['0'])[0] == '1', device=self.device(query)))
+        device = self.device(query)
+        if CTX.modem.running(device):   # lpac shares the spare AT port and would wait minutes for the scan
+            self.fail(409, '这块模组正在扫描或切换网络，结束后再查看 eSIM')
+            return
+        self.send_json(200, CTX.esim.status(fresh=query.get('fresh', ['0'])[0] == '1', device=device))
 
     def get_bark(self, _):
         self.send_json(200, CTX.sms.bark_settings())
@@ -932,6 +944,9 @@ class Handler(BaseHTTPRequestHandler):
         if status.get('own_channels') != 0 or status.get('modem_calls') not in (0, None):
             self.fail(409, '通话进行中或通话状态未知，暂不能操作 eSIM')
             return
+        if CTX.modem.running(device):
+            self.fail(409, '这块模组正在扫描或切换网络，结束后再操作 eSIM')
+            return
         try:
             if path.endswith('/profile'):
                 result = CTX.esim.profile(value.get('action'), value.get('iccid'), value.get('nickname'), device=device)
@@ -943,6 +958,40 @@ class Handler(BaseHTTPRequestHandler):
             self.fail(409, str(error))
             return
         self.send_json(200, result)
+
+    @staticmethod
+    def quiet(device):
+        """No call, no SMS task and no queued command on this modem, and all of that is known."""
+        return CTX.diagnostics.status(force=True, device=device).get('safe_to_repair') is True
+
+    def post_network(self, value, path, _token):
+        # Scanning, selecting and the data session take the modem off its network for a while.
+        device = self.device(value)
+        if not self.quiet(device):
+            self.fail(409, '有通话或短信任务，或状态未知，暂不能调整网络')
+            return
+        try:
+            if path.endswith('/scan'):
+                CTX.modem.start_scan(device)
+            elif path.endswith('/data'):
+                CTX.modem.start_data(value.get('enabled'), device)
+            else:
+                CTX.modem.start_select(value, device)
+        except CTX.modem.ModemError as error:
+            self.fail(409, str(error))
+            return
+        self.send_json(202, CTX.modem.network(device=device))
+
+    def post_at(self, value, _path, _token):
+        device = self.device(value)
+        _, readonly = CTX.modem.check(value.get('command'))
+        if not readonly and not self.quiet(device):
+            self.fail(409, '有通话或短信任务，或状态未知：现在只能发查询命令（以 ? 结尾）')
+            return
+        try:
+            self.send_json(200, CTX.modem.console(value.get('command'), value.get('timeout', 10), device))
+        except CTX.modem.ModemError as error:
+            self.fail(409, str(error))
 
     def post_password(self, value, _path, _token):
         CTX.change_password(value)

@@ -29,7 +29,7 @@ const quality = computed(() => [
   { label: 'RSRQ', value: c.value.signal?.rsrq, unit: 'dB', hint: '', tone: 'off', note: '参考信号质量' },
   { label: 'RSSI', value: c.value.signal?.rssi, unit: 'dBm', hint: '', tone: 'off', note: '总接收功率' }
 ])
-const dataActive = computed(() => (c.value.contexts || []).filter((x: any) => x.active && x.apn !== 'ims'))
+const dataActive = computed(() => (c.value.contexts || []).filter((x: any) => x.active && !['ims', 'sos'].includes(String(x.apn).toLowerCase())))
 const rows = computed(() => {
   const n = c.value.network, cell = c.value.cell || {}
   return [
@@ -68,7 +68,7 @@ const rows = computed(() => {
       <div class="flex flex-wrap gap-2 mb-4">
         <el-tag :type="c.ims?.volte ? 'success' : 'warning'" effect="plain">VoLTE {{ c.ims?.volte ? '已就绪' : c.ims ? '未就绪' : '未知' }}</el-tag>
         <el-tag :type="c.sim?.ready ? 'success' : 'danger'" effect="plain">SIM {{ c.sim?.ready ? '就绪' : c.sim?.inserted === false ? '未插卡' : '未就绪' }}</el-tag>
-        <el-tag :type="dataActive.length ? 'warning' : 'success'" effect="plain">蜂窝上网 {{ dataActive.length ? '已激活：' + dataActive.map((x: any) => x.apn).join('、') : '未激活' }}</el-tag>
+        <el-tag type="info" effect="plain">蜂窝数据 {{ dataActive.length ? '已连接' + (dataActive.some((x: any) => x.apn) ? '：' + dataActive.map((x: any) => x.apn).filter(Boolean).join('、') : '') : '未连接' }}</el-tag>
       </div>
       <div class="grid grid-cols-1 sm:grid-cols-2 gap-x-8 gap-y-1.5 text-sm">
         <div v-for="r in rows" :key="r[0]" class="flex justify-between gap-3 py-1 border-b border-gray-50 dark:border-white/5">
@@ -85,7 +85,7 @@ const rows = computed(() => {
           </span>
         </div>
       </div>
-      <div class="text-xs text-gray-400 mt-3">读取时间 {{ fmtTime(c.checked_at) }} · 来自备用 AT 口 {{ c.port }}，只做查询<span v-if="c.errors?.length"> · {{ c.errors.length }} 项读取失败</span></div>
+      <div class="text-xs text-gray-400 mt-3">读取时间 {{ fmtTime(c.checked_at) }} · 来自备用 AT 口 {{ c.port }}，只做查询<span v-if="c.errors?.length"> · {{ c.errors.length }} 项读取失败</span><span v-if="c.busy"> · 备用 AT 口正忙（扫描网络或 eSIM 操作），显示的是上一次读到的内容</span></div>
     </template>
   </div>
 </template>

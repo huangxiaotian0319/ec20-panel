@@ -61,12 +61,12 @@ print('Static UI: index, %d assets, SPA fallback, security headers: passed' % le
 code, body, _ = request('/api/session')
 assert code == 200 and json.loads(body)['authenticated'] is False
 basic = 'Basic ' + base64.b64encode((auth['username'] + ':' + auth['password']).encode()).decode()
-for path in ('/api/diagnostics', '/api/extensions', '/api/sms/threads', '/api/incidents', '/api/bark', '/api/calls', '/api/blacklist', '/api/cellular', '/api/esim', '/api/sms/export.csv', '/api/modems'):
+for path in ('/api/diagnostics', '/api/extensions', '/api/sms/threads', '/api/incidents', '/api/bark', '/api/calls', '/api/blacklist', '/api/cellular', '/api/esim', '/api/sms/export.csv', '/api/modems', '/api/network'):
     code, _, h = request(path)
     assert code == 401 and 'www-authenticate' not in h, (path, code)
     assert request(path, headers={'Authorization': basic})[0] == 401, path
 for path in ('/api/repair', '/api/modem/reboot', '/api/sms/send', '/api/sms/delete', '/api/extensions/save', '/api/password', '/api/calls/delete', '/api/blacklist/add', '/api/esim/profile', '/api/esim/download',
-             '/api/modems/add', '/api/modems/update', '/api/modems/delete'):
+             '/api/modems/add', '/api/modems/update', '/api/modems/delete', '/api/network/scan', '/api/network/select', '/api/network/data', '/api/modem/at'):
     assert request(path, 'POST')[0] == 401, path
 print('Unauthenticated access and legacy Basic auth: refused')
 
@@ -127,21 +127,26 @@ assert isinstance(fetch('/api/blacklist', cookie)['numbers'], list)
 cellular = fetch('/api/cellular', cookie)
 signal = fetch('/api/signal?hours=1', cookie)
 esim = fetch('/api/esim', cookie)
+network = fetch('/api/network', cookie)
+assert network['available'] is False or {'mode', 'rat', 'roaming', 'registration', 'data', 'job', 'scan'} <= set(network), sorted(network)
 print('Call log: active, %d calls recorded; blacklist: readable' % calls['total'])
 print('Cellular details: %s; signal samples in the last hour: %d; eSIM: %s' % (
     '%s, %s, RSRP %s dBm, VoLTE %s' % (cellular['network']['act'] if cellular['network'] else 'no service', cellular['network']['band'] if cellular['network'] else '-',
                                         cellular['signal'].get('rsrp'), 'ready' if (cellular.get('ims') or {}).get('volte') else 'not ready') if cellular['available'] else 'unavailable (' + cellular['reason'] + ')',
     len(signal['points']), ('eUICC with %d profiles' % len(esim['profiles']) if esim['present'] else 'no eUICC in the modem') if esim['supported'] else 'not supported (' + esim['reason'] + ')'))
+print('Network selection: %s' % ('operator %s, radio %s, roaming %s, 4G registration %s, data session %s' % (
+    network['mode'], network['rat'], network['roaming'], network['registration']['lte'], {True: 'open', False: 'closed', None: 'unreadable'}[(network['data'] or {}).get('active')])
+    if network['available'] else 'unavailable (' + network['reason'] + ')'))
 print('API: device, %d extensions (no passwords listed), %d SMS threads, %d incidents, CSV, availability, system %s: passed'
       % (len(extensions['extensions']), len(threads['threads']), incidents['total'], system['panel_version']))
 
 for path in ('/api/repair', '/api/modem/reboot', '/api/sms/send', '/api/sms/delete', '/api/sms/bark-test', '/api/calls/settings', '/api/calls/delete', '/api/blacklist/add', '/api/blacklist/delete', '/api/esim/profile', '/api/esim/download', '/api/esim/notifications',
-             '/api/modems/add', '/api/modems/update', '/api/modems/delete'):
+             '/api/modems/add', '/api/modems/update', '/api/modems/delete', '/api/network/scan', '/api/network/select', '/api/network/data', '/api/modem/at'):
     assert request(path, 'POST', headers={'Cookie': cookie})[0] == 403, path
 evil = {'Cookie': cookie, 'X-CSRF-Token': session['csrf'], 'Origin': 'https://evil.example'}
 assert request('/api/logout', 'POST', headers=evil)[0] == 403
 assert fetch('/api/session', cookie)['authenticated'] is True
-print('CSRF token and origin checks: passed; no repair, reboot, SMS or Bark request was executed')
+print('CSRF token and origin checks: passed; no repair, reboot, SMS, Bark, network or AT request was executed')
 
 assert request('/api/logout', 'POST', headers={'Cookie': cookie, 'X-CSRF-Token': session['csrf']})[0] == 200
 assert request('/api/diagnostics', headers={'Cookie': cookie})[0] == 401

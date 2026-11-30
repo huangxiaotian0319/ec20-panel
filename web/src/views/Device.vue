@@ -20,6 +20,8 @@ import EmptyState from '../components/EmptyState.vue'
 import RepairPanel from '../components/RepairPanel.vue'
 import CellularCard from '../components/CellularCard.vue'
 import SignalChart from '../components/SignalChart.vue'
+import NetworkCard from '../components/NetworkCard.vue'
+import AtConsole from '../components/AtConsole.vue'
 import { Eye24Regular, EyeOff24Regular, Copy24Regular } from '@vicons/fluent'
 import { Refresh } from '@element-plus/icons-vue'
 
@@ -51,6 +53,7 @@ const features = computed(() => deriveFeatures(d.value || {}, { now: Date.now() 
 const tab = ref('overview')
 const cellular = ref<InstanceType<typeof CellularCard> | null>(null)
 const chart = ref<InstanceType<typeof SignalChart> | null>(null)
+const network = ref<InstanceType<typeof NetworkCard> | null>(null)
 
 const rawNames = [
   { value: 'device', label: '设备状态' }, { value: 'devices', label: '设备列表' },
@@ -78,7 +81,7 @@ function hasVal(v: any) { return v != null && String(v) !== '' }
   <div>
     <PageHeader title="设备" :subtitle="modems.multiple ? `${modems.current?.label || ''} · 4G 模组状态与维护（在顶部切换模组）` : 'Quectel EC20 4G 模组状态与维护'">
       <template #actions>
-        <el-button @click="diag.refresh(); loadDevice(); cellular?.load(true); chart?.load()" :loading="diag.loading || loading"><el-icon class="mr-1"><Refresh /></el-icon>刷新</el-button>
+        <el-button @click="diag.refresh(); loadDevice(); cellular?.load(true); network?.load(true); chart?.load()" :loading="diag.loading || loading"><el-icon class="mr-1"><Refresh /></el-icon>刷新</el-button>
       </template>
     </PageHeader>
 
@@ -175,6 +178,7 @@ function hasVal(v: any) { return v != null && String(v) !== '' }
         <el-tab-pane label="蜂窝网络" name="cellular" lazy>
           <div class="space-y-8">
             <CellularCard ref="cellular" />
+            <NetworkCard ref="network" @changed="cellular?.load(true); loadDevice()" />
             <SignalChart ref="chart" />
           </div>
         </el-tab-pane>
@@ -198,6 +202,9 @@ function hasVal(v: any) { return v != null && String(v) !== '' }
             <p class="text-sm text-gray-500 dark:text-gray-400">每 10 秒刷新；宿主机防火墙与巡检信息每分钟更新。通道就绪表示软件检测通过，实际接打电话、短信送达及外网音频仍需测试。Bark 成功表示推送服务器已接受。</p>
             <RepairPanel />
           </div>
+        </el-tab-pane>
+        <el-tab-pane label="串口调试" name="console" lazy>
+          <AtConsole />
         </el-tab-pane>
         <el-tab-pane label="原始输出" name="raw">
           <div class="flex items-center gap-3 mb-3 flex-wrap">
