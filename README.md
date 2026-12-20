@@ -104,7 +104,7 @@ OpenWrt / iStoreOS 路由器上跑 Asterisk，局域网（或 IPv6 远程）的 
   按 USB 接口号识别，不需要配置。多块模组请用带供电的 USB 口或集线器。
 - 运营商和卡支持 VoLTE（实测：中国移动）。
 - 一个指向路由器的域名（内网 DNS 记录或 hosts 条目即可），面板按这个名字访问。
-- 自己电脑上有 Node.js 20+（构建前端）和 ssh。
+- 自己电脑上有 ssh 和 tar。使用源码时还需要 Node.js 20+；正式部署包已含编译好的前端。
 
 ## 部署
 
@@ -112,13 +112,22 @@ OpenWrt / iStoreOS 路由器上跑 Asterisk，局域网（或 IPv6 远程）的 
 > 隔离容器里启动并登录。**没有在一台空白路由器上完整装过一遍**（开发用的那台是从旧版本升级上来的）。
 > 第一次用请留意每一步的输出。
 
+从 [最新 Release](https://github.com/huangxiaotian0319/ec20-panel/releases/latest) 下载附件 `ec20-panel-2.4.1.tar.gz` 和 `SHA256SUMS`，不要选自动生成的 Source code。以 2.4.1 为例：
+
 ```sh
-git clone <本仓库> && cd <目录>
+sha256sum -c SHA256SUMS
+tar -xzf ec20-panel-2.4.1.tar.gz
+cd ec20-panel-2.4.1
+```
+
+也可以直接克隆仓库并进入源码目录。以下命令仅用于全新安装，已有网关请看[更新与回滚](#更新与回滚)。
+
+```sh
 cp .env.example .env        # 按注释改：面板域名、路由器 LAN 地址和网段
 sh deploy/push.sh root@192.168.1.1 install
 ```
 
-`push.sh` 在本机构建前端，把仓库打包传到路由器，再运行 `deploy/install.sh`。安装脚本会：
+`push.sh` 使用正式包的 `www/` 或在本机构建前端，把部署文件传到路由器，再运行 `deploy/install.sh`。安装脚本会：
 
 1. 把配置、后端、前端写到 `/opt/asterisk-ec20-lan`，生成 AMI 密钥和面板密码（只存在路由器上）。
 2. 生成一张自签名证书（10 年）。换成正式证书：替换 `panel-public/tls/` 下的 `fullchain.pem` 和
@@ -160,8 +169,9 @@ SIP 端口暴露在公网会被扫描，分机密码请保持足够长。
 
 ## 更新与回滚
 
+解压新版部署包并进入目录（使用源码时先 `git pull`），不需要创建或上传 `.env`：
+
 ```sh
-git pull
 sh deploy/push.sh root@192.168.1.1 update
 ```
 

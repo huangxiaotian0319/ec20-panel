@@ -2,6 +2,7 @@
 .env
 site/
 # development data, builds, dependencies
+/dist/
 backend/.devdata/
 __pycache__/
 web/node_modules/
