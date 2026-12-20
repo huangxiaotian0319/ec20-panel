@@ -93,10 +93,22 @@ def load():
     with _lock:
         try:
             items = json.loads(_path().read_text())
-            if not isinstance(items, list) or not items or not all(isinstance(i, dict) and MODEM_ID.fullmatch(str(i.get('id'))) for i in items):
-                raise ValueError
-        except (OSError, ValueError):
+        except FileNotFoundError:
+            if (DATA / 'panel-modems.list').exists():
+                raise ValueError('模组配置丢失，请先恢复配置') from None
             items = [{'id': 'quectel0'}]
+        # A damaged registry is not a fresh installation: never guess the outbound line.
+        if not isinstance(items, list) or not items or len(items) > LIMIT:
+            raise ValueError('模组配置格式不正确')
+        seen, bound = set(), set()
+        for item in items:
+            if not isinstance(item, dict) or not MODEM_ID.fullmatch(str(item.get('id'))) or not isinstance(item.get('enabled', True), bool):
+                raise ValueError('模组配置格式不正确')
+            usb = item.get('usb')
+            if item['id'] in seen or (usb is not None and (not USB_PATH.fullmatch(str(usb)) or usb in bound)):
+                raise ValueError('模组编号或 USB 口配置不正确')
+            seen.add(item['id'])
+            bound.add(usb)
         return [_clean(i) for i in items]
 
 
@@ -135,9 +147,10 @@ def get(ident, items=None):
 
 def resolve(ident=None):
     """The id to act on: the given one when it is an enabled modem, the default modem when none is given."""
-    if ident in (None, ''):
-        return default_id()
-    if not isinstance(ident, str) or ident not in ids():
+    active = ids()
+    if ident in (None, '') and active:
+        return active[0]
+    if not isinstance(ident, str) or ident not in active:
         raise ValueError('模组不存在或已停用')
     return ident
 
@@ -291,8 +304,7 @@ def _ring(value, extensions):
 
 
 def add(value, extensions=(), avoid=()):
-    """Configure a detected modem. Returns the new entry. An id in `avoid` (it still has stored messages of a
-    modem that was removed) is only used when no other is free."""
+    """Configure a detected modem without reusing an id still referenced by another line or its history."""
     with _lock:
         items, found, _ = sync()
         usb = value.get('usb')
@@ -302,8 +314,10 @@ def add(value, extensions=(), avoid=()):
         if len(items) >= LIMIT:
             raise ValueError('最多管理 %d 个模组' % LIMIT)
         chosen = {**suggestion(device), **{role: value[role] for role in ROLES if role in value}}
-        free = ['quectel%d' % n for n in range(10) if not any(m['id'] == 'quectel%d' % n for m in items)]
-        ident = next((i for i in free if i not in avoid), free[0])
+        used = set(avoid) | {m['id'] for m in items}
+        ident = next((i for i in ('quectel%d' % n for n in range(10)) if i not in used), None)
+        if ident is None:
+            raise ValueError('没有可用的模组编号，已保留历史记录的编号不能分配给新模组')
         modem = _clean({'id': ident, 'name': _name(value.get('name', '')), 'usb': usb, 'enabled': True, 'ring': _ring(value.get('ring'), extensions),
                         **_ports(chosen, device['ports'])})
         save(items + [modem])
@@ -357,8 +371,9 @@ def remove(ident):
         modem = get(ident, items)
         if not modem:
             raise ValueError('模组不存在')
-        if len(items) == 1:
-            raise ValueError('至少要保留一个模组')
-        save([m for m in items if m['id'] != ident])
+        remaining = [m for m in items if m['id'] != ident]
+        if not enabled(remaining):
+            raise ValueError('至少要保留一个启用的模组')
+        save(remaining)
         sync()
         return modem

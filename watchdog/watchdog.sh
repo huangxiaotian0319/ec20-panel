@@ -40,13 +40,15 @@ note() {
   printf '%s %s\n' "$(date '+%F %T')" "$*"
   logger -t ec20-watchdog "$*"
 }
-if [ -s "$BASE/data/panel-modems.list" ]; then
-  list=$(cat "$BASE/data/panel-modems.list")
+if [ -e "$BASE/data/panel-modems.list" ]; then
+  list=$(cat "$BASE/data/panel-modems.list") || exit 0
+  devices=$(printf '%s\n' "$list" | awk '$1 !~ /^quectel[0-9]$/ || seen[$1]++ || NF < 4 {exit 1} {print $1}') || exit 0
+elif [ -e "$BASE/data/panel-modems.json" ]; then
+  exit 0
 else
   list='quectel0 legacy 2 1'
+  devices=quectel0
 fi
-devices=$(printf '%s\n' "$list" | awk '$1 ~ /^quectel[0-9]$/ && !seen[$1]++ {print $1}')
-[ -n "$devices" ] || { list='quectel0 legacy 2 1'; devices=quectel0; }
 several=$(printf '%s\n' "$devices" | awk 'NF{n++} END{print (n>1) ? 1 : 0}')
 select_modem() {
   # Everything about one modem: where it is plugged in, its state directory, how notifications name it.
@@ -74,7 +76,12 @@ status() {
   mv "$run/status.new" "$run/status"
 }
 cli() { timeout 10 docker exec asterisk-ec20-lan asterisk -rx "$1" 2>/dev/null; }
-field() { printf '%s\n' "$state" | awk -F: -v k="$1" '{gsub(/^[ \t]+|[ \t]+$/, "", $1); if($1==k){sub(/^[ \t]+/, "", $2); sub(/[ \t]+$/, "", $2); print $2; exit}}'; }
+field() {
+  printf '%s\n' "${2-$state}" | awk -F: -v k="$1" '
+    {gsub(/^[ \t]+|[ \t]+$/, "", $1)}
+    $1==k {n++; if(NF==2){gsub(/^[ \t]+|[ \t]+$/, "", $2); value=$2}}
+    END{if(n==1) print value}'
+}
 notify() {
   if [ "$running" = true ]; then
     timeout 20 docker exec asterisk-ec20-lan python3 /var/lib/asterisk/db/watchdog-notify.py "$@"
@@ -127,40 +134,50 @@ failure() {
 activity() {
   # active: channels in Asterisk as a whole ('' = unknown). mine: the ones that keep this modem from being
   # touched. With one modem that is every channel, as before; with several, only the channels of this modem.
-  core=$(cli 'core show channels count' || :)
-  active=$(printf '%s\n' "$core" | awk '/^[0-9]+ active channels?$/{print $1; exit}')
+  core=$(cli 'core show channels count') || core=''
+  active=$(printf '%s\n' "$core" | awk '/^[0-9]+ active channels?$/{count++; n=$1} END{if(count==1) print n}')
   mine=$active
   if [ "$several" = 1 ] && [ -n "$active" ] && [ "$active" != 0 ]; then
-    channels=$(cli 'core show channels concise' || :)
-    if [ -n "$channels" ]; then
-      mine=$(printf '%s\n' "$channels" | awk -v p="Quectel/$dev-" 'index($0, p)==1 {n++} END{print n+0}')
-    else
-      mine=''
-    fi
+    channels=$(cli 'core show channels concise') || channels=''
+    # The list can fail or change between CLI reads. Do not turn partial/error output into "zero".
+    mine=$(printf '%s\n' "$channels" | awk -F'!' -v p="Quectel/$dev-" -v total="$active" '
+      NF < 14 || !$NF || $1 !~ /^[^\/[:space:]]+\/[^[:space:]]+$/ || seen[$1]++ {bad=1}
+      $1 ~ /^Quectel\// && $1 !~ /^Quectel\/quectel[0-9]-.+$/ {bad=1}
+      index($1,p)==1 {n++}
+      END{if(!bad && NR==total) print n+0}')
   fi
+}
+idle_state() {
+  case "$1" in Free|'Not connected'|'GSM not registered') return 0;; *) return 1;; esac
+}
+known_services() {
+  case "$(field Voice "$1"):$(field SMS "$1")" in Yes:Yes|No:Yes|Yes:No|No:No) return 0;; *) return 1;; esac
+}
+idle_modem() {
+  [ "$(field Device "$2")" = "$1" ] && idle_state "$(field State "$2")" && known_services "$2" &&
+    [ "$(field 'Calls/Channels' "$2")" = 0 ] && [ "$(field 'Tasks in queue' "$2")" = 0 ] && [ "$(field 'Commands in queue' "$2")" = 0 ]
 }
 others_idle() {
   # Restarting the container interrupts every modem: none of them may have a call, an SMS or a command in progress.
   [ "$active" = 0 ] || return 1
   for other in $devices; do
     [ "$other" != "$dev" ] || continue
-    text=$(cli "quectel show device state $other" || :)
-    for key in 'Calls/Channels' 'Tasks in queue' 'Commands in queue'; do
-      value=$(printf '%s\n' "$text" | awk -F: -v k="$key" '{gsub(/^[ \t]+|[ \t]+$/, "", $1); if($1==k){gsub(/[ \t]/, "", $2); print $2; exit}}')
-      [ "$value" = 0 ] || return 1
-    done
+    text=$(cli "quectel show device state $other") || return 1
+    idle_modem "$other" "$text" || return 1
   done
   return 0
 }
 check_modem() {
-  state=$(cli "quectel show device state $dev" || :)
+  state=$(cli "quectel show device state $dev") || state=''
   activity
   calls=$(field 'Calls/Channels')
   tasks=$(field 'Tasks in queue')
   commands=$(field 'Commands in queue')
   device_state=$(field 'State')
+  [ "$(field Device)" = "$dev" ] && known_services "$state" || mine=''
+  case "$device_state" in ''|Unknown) mine='';; esac
   # Fail closed: do not restart when activity cannot be determined.
-  if [ "$mine" != 0 ] || [ "$calls" != 0 ] || [ "$tasks" != 0 ] || [ "$commands" != 0 ]; then
+  if ! idle_state "$device_state" || [ "$mine" != 0 ] || [ "$calls" != 0 ] || [ "$tasks" != 0 ] || [ "$commands" != 0 ]; then
     case "$mine:$calls:$tasks:$commands" in
       *[!0-9:]*|*::*|:*|*:)
         failure
@@ -212,9 +229,13 @@ check_modem() {
   rm -f "$run/limited"
   if [ "$((now-last))" -lt 600 ]; then record action cooldown waiting '修复操作至少间隔10分钟，继续监测'; status 'unhealthy: recovery cooldown'; return 0; fi
   # Recheck immediately before recovery to avoid acting on stale call state.
-  state=$(cli "quectel show device state $dev" || :)
+  state=$(cli "quectel show device state $dev") || state=''
   activity
-  [ "$mine" = 0 ] && [ "$(field 'Calls/Channels')" = 0 ] && [ "$(field 'Tasks in queue')" = 0 ] && [ "$(field 'Commands in queue')" = 0 ] || { record action deferred waiting '修复前复查发现任务或状态不明，暂停操作'; status 'busy-or-unknown: recovery deferred'; return 0; }
+  [ "$mine" = 0 ] && idle_modem "$dev" "$state" || { record action deferred waiting '修复前复查发现任务或状态不明，暂停操作'; status 'busy-or-unknown: recovery deferred'; return 0; }
+  if [ "$(field State)" = Free ] && [ "$(field Voice)" = Yes ] && [ "$(field SMS)" = Yes ]; then
+    status 'healthy'
+    return 0
+  fi
   stage=$(cat "$run/stage" 2>/dev/null || :)
   if [ "$stage" = channel ]; then
     action=modem
@@ -236,7 +257,11 @@ check_modem() {
   if [ "$action" = channel ]; then
     cli "quectel restart gracefully $dev"
   elif [ "$action" = modem ]; then
-    cli "quectel cmd $dev AT+CFUN=1,1"
+    if ! timeout 15 docker exec asterisk-ec20-lan python3 /opt/ec20-panel/modem.py reboot "$dev"; then
+      record action deferred waiting '备用 AT 口不可用或未确认重启，等待下次检查'
+      status 'unhealthy: modem reboot not confirmed'
+      return 0
+    fi
   else
     timeout 30 docker restart asterisk-ec20-lan
     restarted=1

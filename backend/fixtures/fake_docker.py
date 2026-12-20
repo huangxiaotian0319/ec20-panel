@@ -48,6 +48,9 @@ def asterisk(world, command):
 
 def python(world, args):
     script, rest = args[0], args[1:]
+    if script == '/opt/ec20-panel/modem.py' and rest[:1] == ['reboot']:
+        log(kind='reboot', device=rest[1])
+        return 0 if world['devices'][rest[1]].get('spare', True) else 1
     if script.endswith('eventlog.py'):
         log(kind='journal', path=script, args=rest)
         env = {**os.environ, 'EC20_EVENT_DATA': os.environ['WD_DATA'], 'PYTHONDONTWRITEBYTECODE': '1'}

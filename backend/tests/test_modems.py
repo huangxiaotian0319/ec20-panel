@@ -13,6 +13,7 @@ import threading
 import time
 import unittest
 from http.server import ThreadingHTTPServer
+from unittest.mock import patch
 
 BACKEND = pathlib.Path(__file__).resolve().parent.parent
 for extra in ('', 'tests', 'fixtures'):
@@ -174,12 +175,28 @@ class DiscoveryTests(unittest.TestCase):
         self.assertEqual((modems.ids(), modems.default_id(), sorted(nodes())), (['quectel2'], 'quectel2', ['quectel2-audio', 'quectel2-data', 'quectel2-side']))
         self.assertEqual((root / 'data/panel-modems.list').read_text(), 'quectel2 1-5 2 1 工作卡\n')
         self.assertEqual(modems.resolve(None), 'quectel2')
+        with self.assertRaises(ValueError):
+            modems.remove('quectel2')                     # quectel0 is still configured, but disabled
+        self.assertEqual(modems.ids(), ['quectel2'])
         for bad in ('quectel0', 'quectel5', 'x', 5):
             with self.assertRaises(ValueError):
                 modems.resolve(bad)
         modems.update({'id': 'quectel0', 'enabled': True})
         self.assertEqual(modems.remove('quectel2')['id'], 'quectel2')
         self.assertEqual((modems.ids(), sorted(nodes())), (['quectel0'], ['quectel0-audio', 'quectel0-data', 'quectel0-side']))
+        with self.assertRaises(ValueError):
+            modems.add({'usb': '1-5'}, avoid={'quectel%d' % i for i in range(1, 10)})
+
+    def test_broken_registry_does_not_bind_a_different_line(self):
+        root = fresh('bad-registry')
+        fakeusb.plug(root, '1-4')
+        registry = root / 'data/panel-modems.json'
+        for bad in ('[', '[]', '[{"id":"quectel1","enabled":0}]', '[{"id":"quectel2"},{"id":"quectel2"}]',
+                    '[{"id":"quectel1","usb":"1-4"},{"id":"quectel3","usb":"1-4"}]'):
+            registry.write_text(bad)
+            with self.assertRaises(ValueError):
+                modems.sync()
+            self.assertEqual(registry.read_text(), bad)
 
     def test_without_mknod_falls_back_to_mapped_ports(self):
         # a container started from the compose file of 2.2: no CAP_MKNOD, ttyUSB1-3 mapped by name
@@ -329,8 +346,14 @@ class DataTests(unittest.TestCase):
         self.assertEqual(panelapi.sms_messages('10086', device='quectel1')['messages'][0]['device'], 'quectel1')
         csv = panelapi.sms_csv().splitlines()
         self.assertTrue(csv[0].endswith(',说明,模组') and csv[1].endswith(',模组 1') and csv[-1].endswith(',副卡'))
+        filtered = panelapi.sms_csv(device='quectel1').splitlines()
+        self.assertEqual((len(filtered), all(row.endswith(',副卡') for row in filtered[1:])), (4, True))
+        self.assertEqual(panelapi.sms_messages('10086', device='quectel1')['messages'][0]['device_label'], '副卡')
         self.assertEqual(panelapi.sms_delete(key='10086', through=time.time() + 1, device='quectel1'), {'deleted': 1, 'skipped': 0})
         self.assertEqual(len(panelapi.sms_messages('10086')['messages']), 3)
+        modems.update({'id': 'quectel1', 'enabled': False})
+        disabled = panelapi.sms_threads(device='quectel1')['threads'][0]
+        self.assertEqual((disabled['device_label'], disabled['device_active']), ('副卡', False))
         # messages of a modem that was removed stay readable under its id
         modems.remove('quectel1')
         gone = [x for x in panelapi.sms_threads()['threads'] if x['device'] == 'quectel1'][0]
@@ -450,13 +473,23 @@ class DataTests(unittest.TestCase):
         (diagnostics.DATA / 'watchdog-host-health.json').write_text(json.dumps({'checked_at': time.time(), 'watchdog_state': 'healthy', 'watchdog_checked_at': 5,
             'modems': {'quectel0': {'state': 'healthy', 'checked_at': 5}, 'quectel1': {'state': 'unhealthy:', 'checked_at': 7}}}))
         self.assertEqual((diagnostics.status(device='quectel1')['host']['watchdog_state'], diagnostics.status()['host']['watchdog_state']), ('unhealthy:', 'healthy'))
-        with unittest.mock.patch('time.sleep', lambda *_: None):
+        with self.assertRaises(diagnostics.RepairConflict):
+            diagnostics.start_repair(reboot_only=True, device='quectel1')  # no spare port
+        fakeusb.plug(self.root, '1-5')
+        modems.sync()
+        self.cli.states['quectel1'] = 'Free'
+        with patch.object(modem, 'exchange', return_value='\r\nOK\r\n') as exchange, patch.object(diagnostics, 'notify'), \
+                patch.object(diagnostics, 'time', wraps=time) as clock:
+            clock.monotonic.side_effect = (0, 5, 20)
+            clock.sleep.return_value = None
             job = diagnostics.start_repair(reboot_only=True, device='quectel1')
-            deadline = time.monotonic() + 5
+            deadline = time.monotonic() + 2
             while diagnostics.job_status()['state'] == 'running' and time.monotonic() < deadline:
-                pass
+                threading.Event().wait(.01)
+            exchange.assert_called_once_with('AT+CFUN=1,1', 8.0, 'quectel1')
+            self.assertEqual(diagnostics.job_status()['state'], 'success')
         self.assertEqual(job['device'], 'quectel1')
-        self.assertIn('quectel cmd quectel1 AT+CFUN=1,1', self.cli.commands)
+        self.assertFalse(any('quectel cmd' in c for c in self.cli.commands))
         self.assertFalse([c for c in self.cli.commands if 'quectel0' in c and ('CFUN' in c or 'restart' in c)])
         self.assertTrue((diagnostics.DATA / 'watchdog-recoveries-quectel1').read_text().endswith(' manual\n'))
         self.assertFalse((diagnostics.DATA / 'watchdog-recoveries').exists())
@@ -479,6 +512,10 @@ class DataTests(unittest.TestCase):
         self.assertEqual((b['active_channels'], b['own_channels'], b['safe_to_repair']), (2, 0, True))
         with self.assertRaises(diagnostics.RepairConflict):
             diagnostics.start_repair(reboot_only=True, device='quectel0')
+        for detail in ('', 'No such command', leg, leg + '\n' + leg):
+            diagnostics.configure(lambda cmd: detail if cmd == 'core show channels concise' else self.cli(cmd), sms)
+            probe = diagnostics.probe('quectel1')
+            self.assertEqual((probe['own_channels'], probe['safe_to_repair']), (None, False), detail)
         # when the channel list cannot be read the answer is "unknown", which is not safe
         real = self.cli.__call__
         def broken(command):
@@ -534,10 +571,11 @@ class DataTests(unittest.TestCase):
         self.assertEqual(eventlog.query(device='quectel1', status='recovered')['total'], 1)
 
 
-class HttpTests(unittest.TestCase):
+class HttpFixture(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.root = fresh('http')
+        calls.CDR_DB = cls.root / 'master.db'
         fakeusb.plug(cls.root, '1-4')
         fakeusb.plug(cls.root, '1-5')
         modems.sync()
@@ -575,6 +613,38 @@ class HttpTests(unittest.TestCase):
         self.c = Client(self.port)
         self.c.login()
 
+
+class RemovalTests(HttpFixture):
+    def test_replacement_does_not_inherit_a_line_or_history(self):
+        def post(action, **values):
+            return self.c.call_json('POST', '/api/modems/' + action, values)
+
+        self.assertEqual(post('add', usb='1-5')[2]['id'], 'quectel1')
+        self.assertEqual(self.c.call_json('POST', '/api/extensions/save', {'number': '1002', 'name': 'b', 'line': 'quectel1'})[0], 200)
+        self.assertEqual(post('update', id='quectel1', enabled=False)[0], 200)
+        self.assertEqual(post('delete', id='quectel0')[0], 400)
+        self.assertEqual(post('update', id='quectel1', enabled=True)[0], 200)
+        self.assertEqual(server.load()[1]['line'], 'quectel1')
+        eventlog.observe('unhealthy', 3, {'state': 'Not connected'}, device='quectel1')
+        self.assertEqual(post('delete', id='quectel1')[0], 200)
+        self.assertNotIn('line', server.load()[1])
+        # Earlier installations may also have retained samples, CDRs or messages for other removed ids.
+        metrics.record({'dbm': -90}, device='quectel2')
+        with calls.connect() as c:
+            c.execute('CREATE TABLE cdr (AcctId INTEGER PRIMARY KEY, ' + ', '.join(calls.CDR_COLUMNS) + ')')
+            c.execute("INSERT INTO cdr(dstchannel) VALUES('Quectel/quectel3-1234')")
+        sms.incoming('10086', 'old', device='quectel4')
+        fakeusb.plug(self.root, '1-6')
+        s, _, body = post('add', usb='1-6', name='replacement')
+        self.assertEqual((s, body.get('id')), (200, 'quectel5'))
+        line = self.c.call_json('GET', '/api/extensions')[2]['extensions'][1]
+        self.assertEqual((line['line'], line['line_chosen']), ('quectel0', False))
+        self.assertNotIn('context=from-lan-quectel', (server.ROOT / 'pjsip.conf').read_text())
+        self.assertEqual(self.c.call_json('GET', '/api/incidents')[2]['items'][0]['device_label'], 'quectel1')
+        self.assertEqual(self.c.call_json('GET', '/api/signal?device=quectel5')[2]['points'], [])
+
+
+class HttpTests(HttpFixture):
     def test_1_list_add_change(self):
         anon = Client(self.port)
         self.assertEqual(anon.call('GET', '/api/modems', auth=False)[0], 401)
@@ -665,6 +735,12 @@ class HttpTests(unittest.TestCase):
         self.assertEqual(self.c.call_json('POST', '/api/sms/send', {'number': '10086', 'body': 'x', 'id': 'd' * 32, 'device': 'quectel5'})[0], 400)
         sms.incoming('10086', 'a', 'h1', 'quectel0')
         sms.incoming('10086', 'b', 'h2', 'quectel1')
+        with patch.object(sms, 'send', return_value={'status': 'queued'}) as send:
+            for device in ('', None, [], ['quectel0', 'quectel1']):
+                data = {'number': '10086', 'device': device}
+                self.assertEqual(self.c.call_json('POST', '/api/sms/send', {**data, 'body': 'x', 'id': 'd' * 32})[0], 400)
+                self.assertEqual(self.c.call_json('POST', '/api/sms/delete', {**data, 'through': time.time() + 5})[0], 400)
+            send.assert_not_called()
         s, _, b = self.c.call_json('GET', '/api/sms/threads?device=quectel1')
         self.assertEqual((s, [(t['device'], t['count']) for t in b['threads']]), (200, [('quectel1', 1)]))
         self.assertEqual(len(self.c.call_json('GET', '/api/sms/threads')[2]['threads']), 2)
@@ -699,5 +775,4 @@ class HttpTests(unittest.TestCase):
 
 
 if __name__ == '__main__':
-    import unittest.mock
     unittest.main()

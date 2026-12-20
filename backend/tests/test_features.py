@@ -13,7 +13,9 @@ import tempfile
 import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from http.server import ThreadingHTTPServer
+from unittest.mock import patch
 
 BACKEND = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(BACKEND))
@@ -31,7 +33,7 @@ import metrics
 import modem
 import modems
 import fakeusb
-from test_panelapi import Client, FakeCLI, PASSWORD
+from test_panelapi import Client, FakeCLI, PASSWORD, fixture
 
 TMP = tempfile.TemporaryDirectory()
 ROOT = pathlib.Path(TMP.name)
@@ -239,6 +241,64 @@ class SmsTests(unittest.TestCase):
         sms.report({'Payload': 'f' * 32, 'Success': '0', 'Type': '2'})
         self.assertEqual(self.row('f' * 32)['status'], 'submitted')
 
+    def test_report_wins_the_race_with_the_ami_reply(self):
+        request = {'id': 'a' * 32, 'device': 'quectel1', 'number': '10086', 'body': 'YE'}
+
+        def reply():
+            sms.report({'Payload': request['id'], 'Device': 'quectel1', 'Success': '0', 'Type': '0'})
+            return {'ActionID': request['id'], 'Response': 'Success'}
+
+        with patch.object(sms, 'AMI_UP', True), patch.object(sms, 'AMI') as ami:
+            ami.return_value.read.side_effect = reply
+            result = sms.send(request)
+            self.assertEqual(result, {'id': request['id'], 'status': 'failed', 'detail': '模块发送失败'})
+            self.assertEqual(sms.send(request), result)
+            ami.return_value.write.assert_called_once()
+
+    def test_retries_only_replay_the_original_submission(self):
+        request = {'id': 'a' * 32, 'device': 'quectel1', 'number': '10086', 'body': 'YE'}
+
+        def lost_reply():
+            time.sleep(.05)  # let the other callers arrive before the first submit finishes
+            raise ConnectionError('response lost')
+
+        with patch.object(sms, 'AMI_UP', True), patch.object(sms, 'AMI') as ami, ThreadPoolExecutor(6) as pool:
+            ami.return_value.read.side_effect = lost_reply
+            results = list(pool.map(sms.send, [request] * 12))
+            self.assertEqual(results[0]['status'], 'unknown')
+            self.assertEqual(results, [results[0]] * 12)
+            with patch.object(sms, 'AMI_UP', False):
+                self.assertEqual(sms.send(request), {'id': request['id'], **self.row(request['id'])})
+            for change in ({'number': '10010'}, {'body': 'another'}, {'device': 'quectel0'}, {'number': 123}, {'id': 42}):
+                with self.assertRaises(ValueError):
+                    sms.send({**request, **change})
+            ami.return_value.write.assert_called_once()
+
+    def test_incomplete_ami_reply_is_not_a_definite_failure(self):
+        request = {'id': 'd' * 32, 'number': '10086', 'body': 'YE'}
+        with patch.object(sms, 'AMI_UP', True), patch.object(sms, 'AMI') as ami:
+            ami.return_value.read.return_value = {'ActionID': request['id']}
+            self.assertEqual(sms.send(request)['status'], 'unknown')
+            self.assertEqual(sms.send(request)['status'], 'unknown')
+            ami.return_value.write.assert_called_once()
+
+    def test_report_requires_matching_modem_and_recognized_result(self):
+        ident = 'c' * 32
+        self.out(ident, 'queued')
+        report = {'Payload': ident, 'Device': 'quectel0', 'Type': '1', 'Success': '1'}
+        for change in ({'Device': 'quectel1'}, {'Success': '?'}, {'Type': '9'}, {'Payload': None}):
+            sms.report({**report, **change})
+            self.assertEqual(self.row(ident)['status'], 'queued')
+        sms.report({**report, 'Success': '0'})
+        sms.report({**report, 'Type': '0'})
+        self.assertEqual(self.row(ident)['status'], 'delivery_failed')
+
+    def test_concurrent_timestamped_rereads_are_one_sms(self):
+        with ThreadPoolExecutor(6) as pool:
+            ids = list(pool.map(lambda _: sms.incoming('10086', 'same', 'ts', 'quectel1'), range(12)))
+        self.assertEqual(len(set(ids)), 1)
+        self.assertNotEqual(sms.incoming('10086', 'same', 'ts', 'quectel0'), ids[0])
+
     def test_bark_copy_value(self):
         write_config([TARGET])
         old = sms._post_bark
@@ -257,6 +317,10 @@ class SmsTests(unittest.TestCase):
 
 
 class ModemTests(unittest.TestCase):
+    @staticmethod
+    def idle(device):
+        return device == 'quectel0'
+
     def setUp(self):
         self.old = modem.exchange, modem.available
         modem.exchange, modem.available = fake_exchange, lambda device=None: True
@@ -361,37 +425,40 @@ class ModemTests(unittest.TestCase):
 
     def test_select_job(self):
         replies.update({'AT+QCFG="nwscanmode",3,1': '', 'AT+QCFG="roamservice",2,1': '', 'AT+COPS=1,2,"46001",7': '', 'AT+COPS=0': ''})
-        job = modem.start_select({'operator': '46001', 'act': 7, 'rat': '4g', 'roaming': 'on'})
+        job = modem.start_select({'operator': '46001', 'act': 7, 'rat': '4g', 'roaming': 'on'}, quiet=self.idle)
         self.assertEqual(job['kind'], 'select')
         self.assertEqual((settle()['state'], settle()['message']), ('done', '设置已写入模组'))
         self.assertEqual(sent_at, ['AT+QCFG="nwscanmode",3,1', 'AT+QCFG="roamservice",2,1', 'AT+COPS=1,2,"46001",7'])
         sent_at.clear()
-        modem.start_select({'operator': 'auto', 'rat': 'auto', 'roaming': 'auto'})
+        modem.start_select({'operator': 'auto', 'rat': 'auto', 'roaming': 'auto'}, quiet=self.idle)
         self.assertEqual(settle()['state'], 'failed')      # the fake modem has no answer for nwscanmode 0: nothing after it is sent
         self.assertEqual(sent_at, ['AT+QCFG="nwscanmode",0,1'])
         self.assertIn('没有接受设置（ERROR）', settle()['message'])
         # an operator that refuses the card is not kept
         sent_at.clear()
         replies['AT+COPS=1,2,"46011"'] = '+CME ERROR: 30'
-        modem.start_select({'operator': '46011'})
+        modem.start_select({'operator': '46011'}, quiet=self.idle)
         self.assertEqual((settle()['state'], settle()['message']), ('failed', '没有注册上所选的运营商（+CME ERROR: 30），已恢复自动选网'))
         self.assertEqual(sent_at, ['AT+COPS=1,2,"46011"', 'AT+COPS=0'])
         replies['AT+COPS=0'] = 'ERROR'
-        modem.start_select({'operator': '46011'})
+        modem.start_select({'operator': '46011'}, quiet=self.idle)
         self.assertIn('恢复自动选网也没有成功', settle()['message'])
         sent_at.clear()
         for bad in ({}, {'rat': '5g'}, {'roaming': True}, {'operator': '460'}, {'operator': 46001}, {'operator': '46001', 'act': 1}, {'operator': '46001', 'act': False}, {'operator': '46001"\rAT+QPOWD', 'act': 7}):
             with self.assertRaises(ValueError, msg=bad):
-                modem.start_select(bad)
+                modem.start_select(bad, quiet=self.idle)
         self.assertEqual(sent_at, [])
 
     def test_scan_and_data_jobs(self):
+        with self.assertRaises(modem.ModemBusy):
+            modem.start_data(True, quiet=None)
+        self.assertEqual(sent_at, [])
         gate.clear()
         try:
-            job = modem.start_scan()
+            job = modem.start_scan(quiet=self.idle)
             self.assertEqual((job['kind'], job['state'], modem.running()), ('scan', 'running', True))
             with self.assertRaises(modem.ModemBusy):      # one job per modem
-                modem.start_select({'rat': '4g'})
+                modem.start_select({'rat': '4g'}, quiet=self.idle)
             # the repair lock is held meanwhile, so the watchdog (flock -n) and a manual repair stay out
             with (DATA / 'ec20-repair.lock').open('a') as other:
                 with self.assertRaises(BlockingIOError):
@@ -404,23 +471,23 @@ class ModemTests(unittest.TestCase):
         with (DATA / 'ec20-repair.lock').open('a') as other:     # released afterwards
             fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
             with self.assertRaises(modem.ModemBusy) as raised:  # and a job does not start while a repair holds it
-                modem.start_scan()
+                modem.start_scan(quiet=self.idle)
             self.assertIn('巡检或修复', str(raised.exception))
         replies['AT+COPS=?'] = '+CME ERROR: 3'
-        modem.start_scan()
+        modem.start_scan(quiet=self.idle)
         self.assertEqual((settle()['state'], settle()['message']), ('failed', '扫描失败：+CME ERROR: 3'))
         self.assertEqual(len(modem.network()['scan']['operators']), 4)     # the earlier result stays
         sent_at.clear()
         replies.update({'AT+CGACT=1,1': '', 'AT+CGACT=0,1': '+CME ERROR: 30'})
-        modem.start_data(True)
+        modem.start_data(True, quiet=self.idle)
         self.assertEqual((settle()['state'], sent_at[-1]), ('done', 'AT+CGACT=1,1'))
-        modem.start_data(False)
+        modem.start_data(False, quiet=self.idle)
         self.assertEqual((settle()['state'], settle()['message']), ('failed', '模组没有断开数据连接（+CME ERROR: 30）'))
         replies['AT+CGDCONT?'] = '+CGDCONT: 2,"IPV4V6","ims","0.0.0.0",0,0,0,0'
-        modem.start_data(True)
+        modem.start_data(True, quiet=self.idle)
         self.assertIn('读不到模组的数据连接', settle()['message'])
         with self.assertRaises(ValueError):
-            modem.start_data('on')
+            modem.start_data('on', quiet=self.idle)
 
     def test_console(self):
         for text, readonly in (('AT', True), ('ATI', True), ('AT&V', True), ('AT+CPIN?', True), ('at+cops?', True), ('AT+QCFG="usbnet"', False),
@@ -878,6 +945,8 @@ class HttpTests(unittest.TestCase):
             # lpac shares the port: the eSIM page says so instead of waiting for the scan
             self.assertEqual(self.c.call_json('GET', '/api/esim')[0], 409)
             self.assertEqual(self.c.call_json('POST', '/api/esim/notifications', {'action': 'process'})[0], 409)
+            self.assertEqual(self.c.call_json('POST', '/api/modems/update', {'id': 'quectel0', 'data': 3, 'side': 2})[0], 409)
+            self.assertTrue(modem.running('quectel0'))
         finally:
             gate.set()
         self.assertEqual(settle()['state'], 'done')
@@ -910,6 +979,32 @@ class HttpTests(unittest.TestCase):
         self.cli.overrides.clear()
         modem.available = lambda device=None: False
         self.assertEqual(self.c.call_json('POST', '/api/modem/at', {'command': 'AT+CSQ'})[0], 409)
+
+    def test_maintenance_requires_known_idle_queues_and_exclusive_lock(self):
+        change = {'action': 'enable', 'iccid': '89852000001234567890'}
+        state = fixture('device-state.txt')
+        for field, value in (('Calls/Channels', '?'), ('Tasks in queue', '1'), ('Commands in queue', '1'), ('State', 'Unknown'), ('State', 'SMS')):
+            self.cli.overrides['quectel show device state quectel0'] = '\n'.join(
+                field + ' : ' + value if line.strip().startswith(field) else line for line in state.splitlines())
+            self.assertEqual(self.c.call_json('POST', '/api/esim/profile', change)[0], 409, field)
+            self.assertEqual(self.c.call_json('POST', '/api/modems/update', {'id': 'quectel0', 'side': 3})[0], 409, field)
+        for partial in (state.replace('Device ', 'Missing '), state.replace('quectel0', 'quectel1'),
+                        'Tasks in queue : 1\n' + state, state.replace('Voice ', 'Missing '), 'SMS : No\n' + state):
+            self.cli.overrides['quectel show device state quectel0'] = partial
+            self.assertEqual(self.c.call_json('POST', '/api/network/scan', {})[0], 409)
+        self.cli.overrides.clear()
+        with (DATA / 'ec20-repair.lock').open('a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.assertEqual(self.c.call_json('GET', '/api/esim?fresh=1')[0], 409)
+            self.assertEqual(self.c.call_json('POST', '/api/modem/at', {'command': 'AT+CPIN?'})[0], 409)
+            self.assertEqual(self.c.call_json('POST', '/api/esim/profile', change)[0], 409)
+            self.assertEqual(self.c.call_json('POST', '/api/sms/send', {'number': '10086', 'body': 'YE', 'id': 'b' * 32})[0], 409)
+            self.assertEqual(self.c.call_json('POST', '/api/modems/update', {'id': 'quectel0', 'side': 3})[0], 409)
+            self.assertEqual(self.c.call_json('POST', '/api/modem/at', {'command': 'AT+CMEE=1'})[0], 409)
+        self.cli.overrides['core show channels count'] = '1 active channel'
+        self.assertEqual(self.c.call_json('POST', '/api/modem/at', {'command': 'AT+CMEE=1?'})[0], 409)
+        self.assertEqual(sent_at, [])
+        self.assertEqual(esim.status(fresh=True)['profiles'][1]['state'], 'disabled')
 
     def test_esim(self):
         s, _, b = self.c.call_json('GET', '/api/esim')

@@ -781,6 +781,25 @@ class HttpTests(unittest.TestCase):
         self.assertIn('短信控制服务未连接', b['error'])
 
 
+    def test_sms_page_boundary_with_equal_timestamps(self):
+        c = Client(self.port)
+        c.login()
+        rows = [('%032x' % i, '10001' if i % 2 else '+8610001', str(i), 'quectel0') for i in range(51)]
+        rows.append(('e' * 32, '10001', 'other modem', 'quectel1'))
+        with sms.connect() as db:
+            db.executemany("INSERT INTO messages(id,direction,number,body,created,status,device) VALUES(?,'in',?,?,100,'received',?)", rows)
+        path = '/api/sms/messages?number=10001&device=quectel0'
+        first = c.call_json('GET', path)[2]
+        self.assertTrue(first['has_more'])
+        oldest = first['messages'][0]
+        second = c.call_json('GET', path + '&before=100&before_cursor=%d' % oldest['cursor'])[2]
+        self.assertEqual([m['body'] for m in second['messages'] + first['messages']], [str(i) for i in range(51)])
+        self.assertFalse(second['has_more'])
+        threads = c.call_json('GET', '/api/sms/threads?device=quectel0')[2]['threads']
+        self.assertEqual(next(t for t in threads if t['number'] == '10001')['last']['body'], '50')
+        for query in ('before_cursor=2', 'before=100&before_cursor=-1', 'before=nan', 'before=100&before_cursor=99999999999999999999'):
+            self.assertEqual(c.call_json('GET', path + '&' + query)[0], 400)
+
     def test_15_sms_delete(self):
         c = Client(self.port)
         c.login()

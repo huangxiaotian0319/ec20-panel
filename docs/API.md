@@ -56,6 +56,7 @@ is the first enabled one in the list.
 
 ### The `device` parameter
 
+- When present in a JSON body, `device` must be a nonempty string. `null`, `""` and lists are not omissions.
 - **Live endpoints** take an optional `device=<id>` (query parameter for GET, body field for POST). Without
   it the default modem is meant, so a client that knows nothing about several modems keeps working.
   An unknown or disabled id is `400` `模组不存在或已停用`.
@@ -63,7 +64,7 @@ is the first enabled one in the list.
   `POST /api/repair`, `/api/modem/reboot`, `/api/sms/send`, `/api/esim/*`.
 - **History endpoints** take an optional `device` filter; without it they return the records of every
   modem. The filter may name a modem that was removed (its records are kept).
-  `/api/sms/threads`, `/api/sms/messages`, `POST /api/sms/delete` (conversation form), `/api/calls`,
+  `/api/sms/threads`, `/api/sms/messages`, `/api/sms/export.csv`, `POST /api/sms/delete` (conversation form), `/api/calls`,
   `/api/incidents`, `/api/incidents.csv`, `/api/availability`.
 - Stored items carry `device` and `device_label` (the name, or the id when the modem is gone): SMS threads
   and messages, calls, incidents. An SMS conversation is a number **on one modem**: threads are keyed by
@@ -108,18 +109,20 @@ is the first enabled one in the list.
 ### POST /api/modems/add
 `{"usb": "1-5", "name": "副卡", "ring": ["1002"], "data": 2, "audio": 1, "side": 3}` — `usb` must be one of
 `detected`; `name` (≤ 20 characters), `ring` and the ports are optional (ports default to `suggestion`).
-`200` `{"ok": true, "id": "quectel1", …same as GET /api/modems}`. `400` validation, `409` while a call is
-active or call state is unknown.
+`200` `{"ok": true, "id": "quectel1", …same as GET /api/modems}`. `400` validation or no free id (ids
+referenced by stored records are reserved). `409` while any modem has a call, SMS or queued command,
+the state is unknown, or the maintenance lock is held.
 
 ### POST /api/modems/update
 `{"id": "quectel1", …}` with any of `name`, `ring`, `enabled` (bool), `default` (`true`: make it the default
-modem), `usb` (rebind to a detected USB port), `data` / `audio` / `side`. Changing `enabled`, `usb`, `data` or
-`audio` needs the gateway to be idle (`409` otherwise); name, ring list and default can change at any time.
+modem), `usb` (rebind to a detected USB port), `data` / `audio` / `side`. Changing `enabled`, `usb`, `data`,
+`audio` or `side` needs the gateway to be idle (`409` otherwise); name, ring list and default can change at any time.
 The last enabled modem cannot be disabled.
 
 ### POST /api/modems/delete
 `{"id": "quectel1"}` — removes it from the list (its SMS, calls and incidents stay). Needs the gateway to be
-idle. The last modem cannot be removed.
+idle. The last enabled modem cannot be removed. Extensions assigned to a removed modem follow the
+default; disabling a modem temporarily retains the original assignment.
 
 ## EC20 status
 
@@ -203,7 +206,8 @@ the tab is opened, never poll in the background.
 Body `{}`. `202` returns the `repair` job object (`{id, state, message, updated_at}`); then keep
 polling `/api/diagnostics` (every 3 s while `repair.state == "running"`) and show `repair.message`.
 `409 {"error": "…"}` when refused (call/SMS in progress, watchdog busy, or cooldown: at least
-10 minutes between recoveries and at most 3 per hour).
+10 minutes between recoveries and at most 3 per hour per modem). A reboot needs a spare AT port;
+`409` if none is available. Other maintenance operations and in-flight SMS submissions hold the same lock.
 - `/api/repair` = 检查并修复: no-op when healthy; otherwise channel reconnect, then modem reboot.
 - `/api/modem/reboot` = 重启 EC20 模块: soft-reboots the modem even when healthy; phone and SMS are
   down for 1–2 minutes. Always confirm first with: `确定软重启 EC20 模块？电话和短信将暂时不可用。系统会先检查任务，蜂窝上网保持关闭。`
@@ -302,19 +306,21 @@ Confirm first (`删除分机 1003？`).
   "health": {"connected": true, "bark_configured": true, "bark_count": 2}
 }
 ```
-- One thread per contact, newest first. `number` is the conversation key (mainland numbers with and
-  without `+86` are merged) and the display name; `reply_to` is the number to send replies to.
+- One thread per modem and contact, newest first. `device` and `number` form the conversation key
+  (mainland numbers with and without `+86` are merged); `reply_to` is the number to send replies to.
 - `recent` = messages in the last 24 h. `health.connected` false = SMS control link down (sending
   will be refused; say 短信控制连接中).
 - `thread_total` = conversations stored; larger than `threads.length` when the list was cut by `limit`.
 - Unread state is client-side: remember per-thread last seen `created` in localStorage; a thread is
   unread when its `last` is inbound and newer.
 
-### GET /api/sms/messages?number=<thread number>&limit=50&before=<created>
+### GET /api/sms/messages?number=<thread number>&device=<id>&limit=50&before=<created>&before_cursor=<cursor>
 `{"number": "13800138000", "messages": [ …oldest→newest… ], "has_more": true}`
-Message = `{id, direction: "in"|"out", number, body, created, status, detail, bark_status}`.
+Message = `{id, direction: "in"|"out", number, device, device_label, body, created, cursor, status, detail, bark_status}`.
 `limit` 1–200. Returns the newest `limit` messages older than `before` (omit for the latest page).
-Load older pages with `before` = `created` of the oldest loaded message. While a thread is open,
+For older pages send both `before` and `before_cursor` from the oldest loaded message so that equal
+timestamps cannot skip messages. `cursor` is a positive integer tie-breaker, not a message id.
+`before` alone still excludes the entire timestamp for older clients. While a thread is open,
 refresh its latest page when the thread's `last.id` or `last.status` changes in the threads poll.
 - `status` labels: `received` 已接收, `sending` 正在提交, `queued` 队列中, `submitted` 运营商已接受,
   `delivered` 已送达, `failed` 发送失败, `delivery_failed` 送达失败, `unknown` 结果待核对.
@@ -328,17 +334,21 @@ refresh its latest page when the thread's `last.id` or `last.status` changes in 
   U+FFFF), no control chars except newline/tab.
 - `id` is an idempotency key generated in the browser (16 random bytes as hex). Rules, to never
   double-send a paid SMS:
-  - Reuse the same `id` when retrying after a network error or a non-JSON failure.
+  - Reuse the same `id`, `device`, number and text after a network error or an invalid response.
+    An identical retry returns the stored status and detail without another submission; changing the
+    payload under the same id is `400`. This applies to new conversations as well as replies.
   - After a response: if `status` is `unknown` or `sending`, keep the `id` and the text; otherwise
-    generate a new `id`, and clear the text unless `status` is `failed`.
+    generate a new `id`, and clear the text unless `status` is `failed` or `delivery_failed`.
   - On request error show the error plus `；请先检查发送记录，避免重复发送`.
 - Always confirm before sending: `确认使用 SIM 卡向 {number} 发送短信？长短信可能按多条计费。`
 - May take up to ~10 s. `400` with a message when the SMS link is down or input is invalid.
+  `409` while maintenance holds the gateway lock.
 
 ### POST /api/sms/delete
 Two modes, exactly one per request; anything else → `400 {"error": "请求参数不正确"}`.
 - By ids: `{"ids": ["<32 hex>", …]}` — 1–100 message ids. Unknown ids are ignored (idempotent).
-- By thread: `{"number": "13800138000", "through": 1795412590.78}` — `number` is the conversation key
+- By thread: `{"number": "13800138000", "device": "quectel0", "through": 1795412590.78}` — include
+  `device` to affect only this modem; omitting it matches all modems. `number` is the conversation key
   (1–64 chars); `through` is a unix timestamp (number, not bool, `0 < through < 1e11`). Deletes only
   messages with `created <= through`, so a message that arrived after the user last looked survives.
 Response `200 {"deleted": n, "skipped": k}`: messages with status `sending` (send in flight) are never
@@ -346,8 +356,9 @@ deleted and are counted in `skipped`. Bark delivery/batch rows of deleted messag
 Confirm texts: single message `删除这条短信？删除后无法恢复。`; whole thread
 `删除与 {number} 的全部 {count} 条短信？删除后无法恢复。`
 
-### GET /api/sms/export.csv
-All messages as CSV (UTF-8 with BOM, Beijing time): 时间, 方向, 号码, 内容, 状态, 说明. Cells that would be
+### GET /api/sms/export.csv[?device=<id>]
+All or filtered messages as CSV (UTF-8 with BOM, Beijing time): 时间, 方向, 号码, 内容, 状态, 说明, and
+模组 on multi-modem installations. Cells that would be
 read as spreadsheet formulas are prefixed with `'`. Use a plain `<a download>` link.
 
 Messages returned by `/api/sms/messages` carry `code`: the verification code found in an inbound
@@ -485,8 +496,10 @@ eUICC in an EC20; enabling, disabling, downloading and deleting are only tested 
 - download: `{"activation": "LPA:1$smdp.example.com$MATCHING-ID", "confirmation": "optional"}` (up to 3 min)
 - notifications: `{"action": "process"|"remove", "seq": 217}`; without `seq` all of them. `process` sends
   the notification to the operator and removes it.
-`409 {"error": "…"}` when the eUICC refuses, and always during a call or while the call state is unknown.
-Both eSIM routes also answer `409` while a network job of that modem is running (lpac shares the port).
+`409 {"error": "…"}` when the eUICC refuses, the modem has a call or a queued SMS/command, its state
+is unknown or the gateway is performing maintenance.
+Both eSIM routes also answer `409` while a network job or another exclusive maintenance task holds
+the repair lock (lpac shares the port).
 After enable/disable the modem must be restarted (`/api/modem/reboot`) to register with the new profile.
 
 ## Bark push targets

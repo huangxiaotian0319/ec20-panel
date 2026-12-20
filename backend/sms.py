@@ -148,10 +148,12 @@ def health():
  return {'connected':AMI_UP,'bark_configured':bool(count),'bark_count':count}
 
 DEVICE=re.compile(r'quectel[0-9]')
+SEND_LOCKS={'quectel%d'%i:threading.Lock() for i in range(10)}
 def incoming(number,body,source_ts='',device='quectel0'):
  targets=_active_targets()
  with connect() as c:
   # Suppress only modem rereads of the same timestamped message.
+  if source_ts:c.execute('BEGIN IMMEDIATE')
   old=c.execute('SELECT id FROM messages WHERE direction="in" AND number=? AND body=? AND source_ts=? AND device=? AND created>?',(number,body,source_ts,device,time.time()-86400)).fetchone() if source_ts else None
   if old:return old[0]
   ident=secrets.token_hex(16)
@@ -305,18 +307,25 @@ def _confirm_sent(offset, device='quectel0', timeout=6.0):
     return False
 
 def report(e):
- ident=e.get('Payload','')
- if not re.fullmatch('[a-f0-9]{32}',ident):return
- ok=e.get('Success')=='1';kind=e.get('Type')
+ ident=e.get('Payload');kind=e.get('Type')
+ if not isinstance(ident,str) or not re.fullmatch('[a-f0-9]{32}',ident) or kind not in ('0','1','2'):return
+ # Older driver versions report just the unique payload. Check the modem too when present.
+ where=' WHERE id=? AND direction="out"';params=(ident,)
+ if 'Device' in e:
+  if not isinstance(e['Device'],str) or not DEVICE.fullmatch(e['Device']):return
+  where+=' AND device=?';params+=(e['Device'],)
  if kind=='2':
   # The driver gave up waiting for a delivery report. The message itself was handed to the network earlier.
   with connect() as c:
-   c.execute('UPDATE messages SET detail=? WHERE id=? AND direction="out" AND status="submitted"',('模组已发出；有效期内未收到送达报告',ident))
-   c.execute('UPDATE messages SET status="unknown",detail=? WHERE id=? AND direction="out" AND status="queued"',('未收到模组确认和送达报告，请核对接收端',ident))
+   c.execute('UPDATE messages SET detail=?'+where+' AND status="submitted"',('模组已发出；有效期内未收到送达报告',*params))
+   c.execute('UPDATE messages SET status="unknown",detail=?'+where+' AND status IN ("sending","queued")',('未收到模组确认和送达报告，请核对接收端',*params))
   return
+ if e.get('Success') not in ('0','1'):return
+ ok=e['Success']=='1'
  state=('delivered' if ok else 'delivery_failed') if kind=='1' else ('submitted' if ok else 'failed')
  with connect() as c:
-  c.execute('UPDATE messages SET status=?,detail=? WHERE id=? AND direction="out" AND status NOT IN ("delivered","delivery_failed")',(state,{'submitted':'运营商已接受，等待送达报告','delivered':'已收到送达报告','failed':'模块发送失败','delivery_failed':'运营商报告送达失败'}[state],ident))
+  detail={'submitted':'运营商已接受，等待送达报告','delivered':'已收到送达报告','failed':'模块发送失败','delivery_failed':'运营商报告送达失败'}[state]
+  c.execute('UPDATE messages SET status=?,detail=?'+where+' AND status NOT IN ("delivered","delivery_failed")',(state,detail,*params))
 
 def watcher():
  global AMI_UP
@@ -332,17 +341,26 @@ def watcher():
    if a:a.close()
 
 def send(value):
- number=value.get('number','').strip();body=value.get('body','');ident=value.get('id','');device=value.get('device') or 'quectel0'
+ number=value.get('number');body=value.get('body');ident=value.get('id');device=value.get('device','quectel0')
  if not isinstance(device,str) or not DEVICE.fullmatch(device):raise ValueError('模组不存在或已停用')
- if not re.fullmatch(r'\+?[0-9]{3,20}',number):raise ValueError('手机号格式不正确，请勿填写空格或分机号')
+ if not isinstance(number,str) or not re.fullmatch(r'\+?[0-9]{3,20}',number.strip()):raise ValueError('手机号格式不正确，请勿填写空格或分机号')
+ number=number.strip()
  if not isinstance(body,str) or not body.strip() or len(body)>500 or any(ord(x)<32 and x not in '\n\t' for x in body) or any(ord(x)>65535 for x in body):raise ValueError('短信内容需为 1–500 字，暂不支持表情符号或控制字符')
- if not re.fullmatch('[a-f0-9]{32}',ident):raise ValueError('请刷新页面后重试')
- # Reject offline sends before recording or transmitting. Never automatically retry a send.
- if not AMI_UP:raise ValueError('短信控制服务未连接，请稍后重试')
- with connect() as c:
-  prior=c.execute('SELECT id,status FROM messages WHERE id=?',(ident,)).fetchone()
-  if prior:return dict(prior)
-  c.execute('INSERT INTO messages(id,direction,number,body,created,status,detail,device) VALUES(?,?,?,?,?,?,?,?)',(ident,'out',number,body,time.time(),'sending','正在提交',device))
+ if not isinstance(ident,str) or not re.fullmatch('[a-f0-9]{32}',ident):raise ValueError('请刷新页面后重试')
+ # The log names only the modem. Serialize through the final result, but release SQLite before AMI
+ # so reports and other modems can still write while a retry on this modem waits.
+ with SEND_LOCKS[device]:
+  with connect() as c:
+   c.execute('BEGIN IMMEDIATE')
+   prior=c.execute('SELECT direction,device,number,body,status,detail FROM messages WHERE id=?',(ident,)).fetchone()
+   if prior:
+    if tuple(prior)[:4]!=('out',device,number,body):raise ValueError('该发送编号已用于其他短信，请检查发送记录')
+    return {'id':ident,'status':prior['status'],'detail':prior['detail']}
+   if not AMI_UP:raise ValueError('短信控制服务未连接，请稍后重试')
+   c.execute('INSERT INTO messages(id,direction,number,body,created,status,detail,device) VALUES(?,?,?,?,?,?,?,?)',(ident,'out',number,body,time.time(),'sending','正在提交',device))
+  return _submit(ident,device,number,body)
+
+def _submit(ident,device,number,body):
  a=None;sent=False
  try:
   try:logpos=ASTLOG.stat().st_size
@@ -361,14 +379,20 @@ def send(value):
     status='submitted';detail='模组已确认发出，等待送达报告'
    else:
     status='queued';detail='已加入发送队列；暂未收到模组确认'
-  else:
+  elif reply.get('Response')=='Error':
    status='failed';detail='模块拒绝发送，请检查 EC20 状态'
+  else:
+   raise ValueError('incomplete AMI reply')
  except Exception:
   status='unknown' if sent else 'failed';detail='提交结果未知，请核对接收端，避免重复发送' if sent else '连接失败，未发送'
  finally:
-  if a:a.close()
- with connect() as c:c.execute('UPDATE messages SET status=?,detail=? WHERE id=? AND status="sending"',(status,detail,ident))
- return {'id':ident,'status':status,'detail':detail}
+  if a:
+   try:a.close()
+   except OSError:pass
+ with connect() as c:
+  # The report listener can finish before the AMI action returns.
+  c.execute('UPDATE messages SET status=?,detail=? WHERE id=? AND status="sending"',(status,detail,ident))
+  return dict(c.execute('SELECT id,status,detail FROM messages WHERE id=?',(ident,)).fetchone())
 
 def start():
  init()

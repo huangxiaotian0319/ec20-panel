@@ -168,9 +168,11 @@ sh deploy/push.sh root@192.168.1.1 update
 更新脚本（路由器上的 `update.sh`）在切换前会：在生产镜像里跑全部后端和巡检测试；构建候选镜像；在一次性
 容器里用真实的 Asterisk 自检（短信交接、CDR、黑名单、双模组的来电归属和按线路外呼，见
 `deploy/selftest.sh`）；确认没有通话和模组任务。切换会重启电话容器几秒钟。新后端起不来，或者切换前就绪的
-模组在 150 秒内没有重新就绪，会自动换回旧的。
+模组在 150 秒内没有重新就绪，会自动换回旧的。切换前已在搜网的模组不要求立即驻网，但原有语音和
+短信通道必须恢复。如果电话服务仍在运行，回滚前会再检查通话和队列；忙碌或无法确认时暂缓回滚。
 
 - 回到上一版后端（连同它的模组配置和巡检脚本）：`/opt/asterisk-ec20-lan/update.sh --rollback`
+- 同时更新了界面时，可另行恢复上一版界面：`/opt/asterisk-ec20-lan/update-ui.sh /opt/asterisk-ec20-lan/backups/panel-prev --keep-assets`
 - 只换界面（不重启任何东西）：`/opt/asterisk-ec20-lan/update-ui.sh <含 www/ 的目录>`
 - 只读验证：`docker exec asterisk-ec20-lan python3 /var/lib/asterisk/db/verify-panel.py`
 

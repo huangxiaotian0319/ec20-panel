@@ -103,7 +103,7 @@ for m in active:
     assert fetch('/api/device?device=' + m['id'], cookie)['name'] == m['id'], m['id']
     assert own['host']['watchdog_state'] != 'unknown' and time.time() - own['host']['watchdog_checked_at'] < 200, (m['id'], 'the host watchdog has not checked this modem')
     print('Modem:', line + ':', own['state'], 'voice:', own['voice'], 'SMS:', own['sms'], 'spare AT port:', 'yes' if m['ports']['side'] else 'no')
-assert request('/api/device?device=quectel9', headers={'Cookie': cookie})[0] == 400
+assert request('/api/device?device=quectel10', headers={'Cookie': cookie})[0] == 400
 print('Modems: %d configured, %d enabled, %d plugged in but not configured' % (len(listing['modems']), len(active), len(listing['detected'])))
 device = fetch('/api/device', cookie)
 assert device['state'] and 'level' in device['signal']

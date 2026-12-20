@@ -103,8 +103,16 @@ for i in $(seq 1 40); do
   sleep 2
 done
 [ "$ok" = 1 ] || die "the backend did not start; see: docker logs asterisk-ec20-lan"
-if ! crontab -l 2>/dev/null | grep -q "$BASE/watchdog-run.sh"; then
-  (crontab -l 2>/dev/null; echo "* * * * * $BASE/watchdog-run.sh >/tmp/ec20-watchdog-last.log 2>&1 # ec20-watchdog") | crontab -
+line="* * * * * $BASE/watchdog-run.sh >/tmp/ec20-watchdog-last.log 2>&1 # ec20-watchdog"
+if ! jobs=$(LC_ALL=C crontab -l 2>&1); then
+  case "$jobs" in
+    ''|*'no crontab for '*|*'No such file or directory'*) jobs= ;;
+    *) die 'cannot read crontab' ;;
+  esac
+fi
+if ! printf '%s\n' "$jobs" | grep -v '^[[:space:]]*#' | grep -qF "$BASE/watchdog-run.sh"; then
+  { [ -z "$jobs" ] || printf '%s\n' "$jobs"; printf '%s\n' "$line"; } | crontab -
+  crontab -l 2>/dev/null | grep -qxF "$line" || die 'watchdog cron entry was not installed'
   /etc/init.d/cron enable >/dev/null 2>&1 || :
   /etc/init.d/cron restart >/dev/null 2>&1 || :
 fi

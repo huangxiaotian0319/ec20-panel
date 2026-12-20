@@ -21,7 +21,12 @@ MODE=${1:-}
 say() { printf '%s %s\n' "$(date '+%T')" "$*"; }
 die() { say "ABORT: $*"; exit 1; }
 cli() { docker exec asterisk-ec20-lan asterisk -rx "$1" 2>/dev/null; }
-field() { printf '%s\n' "$2" | awk -F: -v k="$1" '{gsub(/^[ \t]+|[ \t]+$/, "", $1); if($1==k){sub(/^[ \t]+/, "", $2); sub(/[ \t]+$/, "", $2); print $2; exit}}'; }
+field() {
+  printf '%s\n' "$2" | awk -F: -v k="$1" '
+    {gsub(/^[ \t]+|[ \t]+$/, "", $1)}
+    $1==k {n++; if(NF==2){gsub(/^[ \t]+|[ \t]+$/, "", $2); value=$2}}
+    END{if(n==1) print value}'
+}
 
 wait_api() {  # $1 = attempts, 2 s apart
   i=0
@@ -32,47 +37,70 @@ wait_api() {  # $1 = attempts, 2 s apart
   return 1
 }
 
-driver_devices() {  # the modems the running driver knows, one id per line
-  cli 'quectel show devices' | awk '$1 ~ /^quectel[0-9]$/ {print $1}'
-}
-
-ready_devices() {  # the modems that are Free with voice and SMS, on one line
-  out=''
-  for d in $(driver_devices); do
-    state=$(cli "quectel show device state $d" || :)
-    if [ "$(field State "$state")" = Free ] && [ "$(field Voice "$state")" = Yes ] && [ "$(field SMS "$state")" = Yes ]; then out="$out $d"; fi
+read_modems() {
+  # A failed or partial CLI read is not a gateway with zero ready modems.
+  table=$(cli 'quectel show devices') || return 1
+  known=$(printf '%s\n' "$table" | awk '$1 ~ /^quectel[0-9]$/ {print $1}' | sort)
+  [ -n "$known" ] && [ "$known" = "$expected" ] || return 1
+  ready='' connected=''
+  for d in $known; do
+    state=$(cli "quectel show device state $d") || return 1
+    [ "$(field Device "$state")" = "$d" ] || return 1
+    status=$(field State "$state")
+    case "$status" in Free|'Not connected'|'GSM not registered') ;; *) return 1;; esac
+    if [ "$1" = idle ]; then
+      for key in 'Calls/Channels' 'Tasks in queue' 'Commands in queue'; do
+        [ "$(field "$key" "$state")" = 0 ] || return 1
+      done
+    fi
+    case "$(field Voice "$state"):$(field SMS "$state")" in
+      Yes:Yes)
+        [ "$status" = 'Not connected' ] || connected="$connected $d"
+        [ "$status" != Free ] || ready="$ready $d" ;;
+      No:Yes|Yes:No|No:No) ;;
+      *) return 1 ;;
+    esac
   done
-  printf '%s\n' "$out"
+  return 0
 }
 
-wait_modems() {  # $1 = modems that must be ready again, $2 = seconds
-  [ -n "${1# }" ] || return 0
+wait_modems() {  # Even an unregistered modem must come back with its voice/SMS channel.
   i=0
-  while [ "$i" -lt "$2" ]; do
-    now_ready=" $(ready_devices) "
-    missing=''
-    for d in $1; do
-      case "$now_ready" in *" $d "*) ;; *) missing="$missing $d";; esac
-    done
-    [ -n "$missing" ] || return 0
+  while [ "$i" -lt "$1" ]; do
+    if read_modems check; then
+      missing=''
+      for d in $CONNECTED_BEFORE; do
+        case "$connected " in *" $d "*) ;; *) missing="$missing $d";; esac
+      done
+      for d in $READY_BEFORE; do
+        case "$ready " in *" $d "*) ;; *) missing="$missing $d";; esac
+      done
+      [ -n "$missing" ] || return 0
+    else
+      missing=' incomplete driver state'
+    fi
     i=$((i + 5)); sleep 5
   done
   return 1
 }
 
+check_idle() {
+  core=$(cli 'core show channels count') || die 'cannot read call state'
+  [ "$(printf '%s\n' "$core" | awk '/^[0-9]+ active channels?$/{print $1}')" = 0 ] || die 'a call is active (or state unknown); retry later'
+  read_modems idle || die 'modem busy, missing or state unknown; retry later'
+  READY_BEFORE=$ready
+  CONNECTED_BEFORE=$connected
+}
+
 idle_gate() {  # same rules as the watchdog: hold the shared lock, no call, no task on any modem
   exec 8>"$BASE/data/ec20-repair.lock"
   flock -n 8 || die 'monitor or repair is busy; retry in a minute'
-  core=$(cli 'core show channels count' || :)
-  printf '%s\n' "$core" | grep -q '^0 active channels$' || die 'a call is active (or state unknown); retry later'
-  known=$(driver_devices)
-  [ -n "$known" ] || die 'the modem driver does not answer; retry later'
-  for d in $known; do
-    state=$(cli "quectel show device state $d" || :)
-    for key in 'Calls/Channels' 'Tasks in queue' 'Commands in queue'; do
-      [ "$(field "$key" "$state")" = 0 ] || die "modem $d busy or state unknown ($key); retry later"
-    done
-  done
+  expected=quectel0
+  if [ -e "$BASE/data/panel-modems.list" ] || [ -e "$BASE/data/panel-modems.json" ]; then
+    ids=$(awk '$1 !~ /^quectel[0-9]$/ || seen[$1]++ || NF < 4 {exit 1} {print $1}' "$BASE/data/panel-modems.list") || die 'invalid modem list'
+    expected=$(printf '%s\n' "$ids" | sort)
+  fi
+  check_idle
 }
 
 restore_prev() {  # every step is attempted; nonzero when any failed
@@ -81,10 +109,15 @@ restore_prev() {  # every step is attempted; nonzero when any failed
     if [ -f "$PREV/panel/$f" ]; then cp "$PREV/panel/$f" "$BASE/panel/$f" || rc=1; else rm -f "$BASE/panel/$f"; fi
   done
   for f in compose.yaml Dockerfile.panel config/modules.conf config/cdr.conf; do cp "$PREV/$f" "$BASE/$f" || rc=1; done
-  [ -f "$PREV/config/cdr_sqlite3_custom.conf" ] || rm -f "$BASE/config/cdr_sqlite3_custom.conf"
+  if [ -f "$PREV/config/cdr_sqlite3_custom.conf" ]; then
+    cp "$PREV/config/cdr_sqlite3_custom.conf" "$BASE/config/" || rc=1
+  else
+    rm -f "$BASE/config/cdr_sqlite3_custom.conf"
+  fi
   # The modem configuration and the host watchdog go back with the backend they belong to.
   [ ! -f "$PREV/config/quectel.conf" ] || cp "$PREV/config/quectel.conf" "$BASE/config/quectel.conf" || rc=1
   for f in $HOST; do [ ! -f "$PREV/host/$f" ] || cp "$PREV/host/$f" "$BASE/$f" || rc=1; done
+  [ ! -f "$PREV/host/watchdog-notify.py" ] || cp "$PREV/host/watchdog-notify.py" "$BASE/data/" || rc=1
   [ ! -f "$PREV/host/99-ec20-no-internet" ] || cp "$PREV/host/99-ec20-no-internet" "$HOTPLUG" || rc=1
   # A backend from before 2.3 has one outgoing line: its dialplan has no per-modem contexts.
   if ! grep -q 'modems' "$PREV/panel/server.py" 2>/dev/null; then
@@ -115,9 +148,9 @@ if [ "$MODE" = '--rollback' ]; then
   restore_prev || die 'the previous backend did not answer either; inspect the containers now'
   say 'previous backend API is answering'
   sleep 5
-  wait_modems "$(driver_devices | tr '\n' ' ')" 180 || say 'WARNING: not every modem is ready after 180 s (the watchdog keeps monitoring)'
-  exec 8>&-
+  wait_modems 180 || say 'WARNING: not every modem is back after 180 s (the watchdog keeps monitoring)'
   "$BASE/watchdog-run.sh" || :
+  exec 8>&-
   say 'rollback complete (the web UI was not changed; pages of newer features will show errors)'
   exit 0
 fi
@@ -191,27 +224,45 @@ say 'candidate verified: files identical, modules import, lpac runs, device acce
 
 idle_gate
 say 'idle gate passed; saving the rollback slot'
-rm -rf "$PREV.new"
-mkdir -p "$PREV.new/panel" "$PREV.new/config"
-for f in $FILES; do [ ! -f "$BASE/panel/$f" ] || cp "$BASE/panel/$f" "$PREV.new/panel/$f"; done
-for f in compose.yaml Dockerfile.panel config/modules.conf config/cdr.conf config/quectel.conf; do cp "$BASE/$f" "$PREV.new/$f"; done
-[ ! -f "$BASE/config/cdr_sqlite3_custom.conf" ] || cp "$BASE/config/cdr_sqlite3_custom.conf" "$PREV.new/config/"
-mkdir "$PREV.new/host"
-for f in $HOST; do cp "$BASE/$f" "$PREV.new/host/$f"; done
-[ ! -f "$HOTPLUG" ] || cp "$HOTPLUG" "$PREV.new/host/99-ec20-no-internet"
-rm -rf "$PREV"
-mv "$PREV.new" "$PREV"
+mkdir -p "$BASE/backups"
+slot=$(mktemp -d "$PREV.XXXXXX")
+mkdir "$slot/panel" "$slot/config" "$slot/host"
+for f in $FILES; do [ ! -f "$BASE/panel/$f" ] || cp "$BASE/panel/$f" "$slot/panel/$f"; done
+for f in compose.yaml Dockerfile.panel config/modules.conf config/cdr.conf config/quectel.conf; do cp "$BASE/$f" "$slot/$f"; done
+[ ! -f "$BASE/config/cdr_sqlite3_custom.conf" ] || cp "$BASE/config/cdr_sqlite3_custom.conf" "$slot/config/"
+for f in $HOST; do cp "$BASE/$f" "$slot/host/$f"; done
+[ ! -f "$BASE/data/watchdog-notify.py" ] || cp "$BASE/data/watchdog-notify.py" "$slot/host/"
+[ ! -f "$HOTPLUG" ] || cp "$HOTPLUG" "$slot/host/99-ec20-no-internet"
+if [ -f "$STAGE/www/index.html" ]; then
+  mkdir "$slot/www"
+  cp -R "$BASE/panel-public/www/assets" "$slot/www/"
+  for f in favicon.svg theme-init.js index.html; do
+    [ ! -f "$BASE/panel-public/www/$f" ] || cp "$BASE/panel-public/www/$f" "$slot/www/"
+  done
+fi
+if [ -d "$PREV" ]; then
+  suffix=$(date +%Y%m%d-%H%M%S)-$$
+  [ ! -e "$PREV-$suffix" ] || die 'previous backup already exists'
+  docker tag "$PREV_IMAGE" "$PREV_IMAGE-$suffix"
+  mv "$PREV" "$PREV-$suffix"
+fi
+mv "$slot" "$PREV"
 docker tag local/asterisk-ec20:panel "$PREV_IMAGE"
-READY_BEFORE=$(ready_devices)
+check_idle
 say "modems ready before the switch:${READY_BEFORE:- none}"
 
 abort_restored() {  # $1 = what went wrong
+  # Even if the HTTP API is down, Asterisk might have started taking calls.
+  case "$(docker inspect -f '{{.State.Status}}' asterisk-ec20-lan 2>/dev/null)" in
+    exited|dead|created) ;;
+    *) (check_idle) || die "rollback deferred: activity or state unknown; inspect the gateway and retry $STAGE/deploy/update.sh --rollback when idle" ;;
+  esac
   say "$1; restoring the previous backend"
   if restore_prev; then
     sleep 5
-    wait_modems "$READY_BEFORE" 180 || say 'WARNING: not every modem is ready again after 180 s (the watchdog keeps monitoring)'
-    exec 8>&-
+    wait_modems 180 || say 'WARNING: not every modem is back after 180 s (the watchdog keeps monitoring)'
     "$BASE/watchdog-run.sh" || :
+    exec 8>&-
     die 'update aborted; previous backend restored and answering'
   fi
   exec 8>&-
@@ -223,19 +274,23 @@ switch_to_candidate || abort_restored 'the new backend did not start or answer w
 say 'backend API is answering'
 sleep 5
 # Phone service must come back by itself: every modem that was ready before has to be ready again.
-if wait_modems "$READY_BEFORE" 150; then say "modems ready after the switch:$(ready_devices)"
-else abort_restored "not ready again within 150 s:$missing"; fi
+if wait_modems 150; then
+  say "modems ready after the switch:${ready:- none}"
+else
+  abort_restored "not ready again within 150 s:$missing"
+fi
 # The host side of this version: watchdog (checks every modem) and the rule that keeps wwan interfaces down.
 for f in $HOST; do cp "$STAGE/watchdog/$f" "$BASE/$f"; chmod 700 "$BASE/$f"; done
 cp "$STAGE/watchdog/notify.py" "$BASE/data/watchdog-notify.py"
 chmod 600 "$BASE/data/watchdog-notify.py"
 [ ! -f "$HOTPLUG" ] || cp "$STAGE/watchdog/99-ec20-no-internet" "$HOTPLUG"
-exec 8>&-
+# Refresh host facts under the lock; only the scheduled watchdog should trigger recovery.
 "$BASE/watchdog-run.sh" || :
+exec 8>&-
 for f in update.sh update-ui.sh; do cp "$STAGE/deploy/$f" "$BASE/$f"; chmod 700 "$BASE/$f"; done
 if [ -f "$STAGE/www/index.html" ]; then
   say 'updating the web UI'
-  sh "$BASE/update-ui.sh" "$STAGE" || die "web UI update failed; the backend is updated. Retry: $BASE/update-ui.sh $STAGE"
+  sh "$BASE/update-ui.sh" "$STAGE" --keep-assets || die "web UI update failed; the backend is updated. Retry: $BASE/update-ui.sh $STAGE --keep-assets"
 fi
 cp "$STAGE/deploy/verify.py" "$BASE/data/verify-panel.py"
 chmod 644 "$BASE/data/verify-panel.py"

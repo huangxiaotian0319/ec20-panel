@@ -21,10 +21,12 @@ for f in favicon.svg theme-init.js index.html; do
   mv "$WWW/.$f.new" "$WWW/$f"
 done
 chmod -R a+rX "$WWW"
-# Assets of earlier builds are removed once a day old; tabs opened before the update may still load them.
-for f in "$WWW"/assets/*; do
-  [ -f "$STAGE/www/assets/$(basename "$f")" ] || find "$f" -mtime +0 -exec rm -f {} \;
-done
+# A versioned upgrade keeps the prior assets available for rollback and still-open tabs.
+if [ "${2:-}" != --keep-assets ]; then
+  for f in "$WWW"/assets/*; do
+    [ -f "$STAGE/www/assets/$(basename "$f")" ] || find "$f" -mtime +0 -exec rm -f {} \;
+  done
+fi
 main=$(grep -o '/assets/index-[^"]*\.js' "$STAGE/www/index.html" | head -1)
 curl -fsS -m 10 ${EC20_TLS_SELF_SIGNED:+-k} --resolve "$HOST:18080:$EC20_LAN_HOST" "https://$HOST:18080/" | grep -q "$main" \
   || { echo 'ABORT: nginx is not serving the new index.html'; exit 1; }

@@ -2,10 +2,8 @@
 import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { usePolling } from '../composables/usePolling'
-import { useSmsSender } from '../composables/useSmsSender'
-import { draftIdFor } from '../utils/sendDraft'
-import { apiPost } from '../services/api'
-import { apiGet } from '../services/api'
+import { useSmsSender, type SmsSendOutcome } from '../composables/useSmsSender'
+import { apiGet, apiPost } from '../services/api'
 import { fmtTime, fmtDate } from '../utils/format'
 import { validateSmsNumber, validateSmsBody } from '../utils/validate'
 import { estimateSms } from '../utils/sms'
@@ -41,14 +39,20 @@ const hasMore = ref(false)
 const search = ref('')
 const showNew = ref(false)
 const newForm = ref({ number: '', body: '', device: '' })
-const newSending = ref(false)
 const text = ref('')
 const sender = useSmsSender()
+const confirming = ref(false)
+const busy = computed(() => confirming.value || sender.sending.value)
+const conversationPane = ref(false)
 const scrollEl = ref<HTMLElement | null>(null)
 const wasAtBottom = ref(true)
 const seenKey = (t: any) => seenKeyFor(t.device, t.number)
 function seen(t: any) { try { return Number(localStorage.getItem(seenKey(t)) || 0) } catch { return 0 } }
-function markSeen(t: any) { try { localStorage.setItem(seenKey(t), String(Math.floor(Date.now() / 1000))) } catch { /* ignore */ } }
+function markSeen(t: any) {
+  const last = messages.value.at(-1)
+  if (document.hidden || !last || t?.last?.id !== last.id) return
+  try { localStorage.setItem(seenKey(t), String(last.created)) } catch { /* ignore */ }
+}
 const unread = computed(() => {
   const m = new Map<string, boolean>()
   for (const t of threads.value) m.set(threadKey(t), isThreadUnread(t, seen(t)))
@@ -56,57 +60,72 @@ const unread = computed(() => {
 })
 const isActive = (t: any) => !!activeNumber.value && t.number === activeNumber.value && (t.device || '') === activeDevice.value
 const findActive = () => threads.value.find(isActive)
-// the modem part of a request about the open conversation
-const scope = () => (activeDevice.value ? `&device=${activeDevice.value}` : '')
+let selection = 0
+let listRequest = 0
+let messageRequest = 0
 
 async function loadThreads(silent = false) {
+  const request = ++listRequest
   if (!silent) loading.value = true
   try {
     const r = await apiGet('/sms/threads?limit=1000' + (filterDevice.value ? `&device=${filterDevice.value}` : ''))
-    const prevLast = findActive()?.last
+    if (request !== listRequest) return false
     threads.value = r.threads || []; data.value = r; err.value = ''
     const cur = findActive()
-    if (cur?.last && (!prevLast || cur.last.id !== prevLast.id || cur.last.status !== prevLast.status)) {
-      await mergeLatest()
+    const last = messages.value.at(-1)
+    if (cur && !msgLoading.value) {
+      if (cur.last.id !== last?.id || cur.last.status !== last.status || cur.last.detail !== last.detail ||
+          messages.value.slice(-50).some(m => ['sending', 'queued', 'submitted', 'unknown'].includes(m.status))) {
+        await loadMessages('latest')
+      } else markSeen(cur)
     }
-    if (cur && !document.hidden) markSeen(cur)
-  } catch (e: any) { err.value = e.message }
-  finally { loading.value = false }
+    return request === listRequest
+  } catch (e: any) {
+    if (request === listRequest) err.value = e.message
+    return false
+  } finally { if (request === listRequest) loading.value = false }
 }
-async function fetchLatest() {
-  const r = await apiGet(`/sms/messages?number=${encodeURIComponent(activeNumber.value)}&limit=50` + scope())
-  return r
-}
-async function mergeLatest() {
-  try {
-    const r = await fetchLatest()
-    const map = new Map(messages.value.map((m: any) => [m.id, m]))
-    for (const m of r.messages || []) map.set(m.id, m)
-    messages.value = [...map.values()].sort((a: any, b: any) => (a.created || 0) - (b.created || 0))
-    hasMore.value = !!r.has_more
-    scrollBottomIfNeeded()
-  } catch { /* keep old messages */ }
-}
-async function loadMessages(n: string, before?: number) {
+async function loadMessages(mode: 'replace' | 'older' | 'latest' = 'replace') {
+  const number = activeNumber.value, device = activeDevice.value
+  if (!number || !device) return
+  const request = ++messageRequest
+  const query = new URLSearchParams({ number, device, limit: '50' })
+  const oldest = messages.value[0]
+  if (mode === 'older' && oldest) {
+    query.set('before', String(oldest.created))
+    if (oldest.cursor) query.set('before_cursor', String(oldest.cursor))
+  }
   msgLoading.value = true; msgErr.value = ''
   try {
-    const r = await apiGet(`/sms/messages?number=${encodeURIComponent(n)}&limit=50${before ? '&before=' + before : ''}` + scope())
-    messages.value = before ? [...r.messages, ...messages.value] : r.messages
-    hasMore.value = !!r.has_more
-    scrollBottomIfNeeded()
-  } catch (e: any) { msgErr.value = e.message } finally { msgLoading.value = false }
+    const r = await apiGet(`/sms/messages?${query}`)
+    if (request !== messageRequest) return
+    if (r.device !== device || r.messages.some((m: any) => m.device !== device)) throw new Error('短信所属模组不一致，请刷新会话')
+    if (mode === 'older') {
+      messages.value = [...r.messages, ...messages.value]
+      hasMore.value = !!r.has_more
+    } else {
+      // Preserve loaded history only when the two pages overlap; never join across a gap.
+      const overlap = mode === 'latest' && r.has_more ? messages.value.findIndex(m => m.id === r.messages[0]?.id) : -1
+      if (overlap >= 0) messages.value = [...messages.value.slice(0, overlap), ...r.messages]
+      else { messages.value = r.messages; hasMore.value = !!r.has_more }
+      activeNumber.value = r.number
+      markSeen(findActive())
+      void scrollBottomIfNeeded()
+    }
+  } catch (e: any) { if (request === messageRequest) msgErr.value = e.message }
+  finally { if (request === messageRequest) msgLoading.value = false }
 }
 /** Open the conversation with `n` on modem `device`; without a modem, the newest conversation with that number. */
 async function selectThread(n: string, device?: string) {
-  const t = threads.value.find(x => x.number === n && (device == null || (x.device || '') === device))
-  activeNumber.value = n
-  activeDevice.value = t?.device || device || ''
+  const t = threads.value.find(x => (x.number === n || x.reply_to === n) && (!device || x.device === device))
+  if (!t || !isActive(t)) closeThread()
+  activeNumber.value = t?.number || n
+  activeDevice.value = t?.device || device || modems.defaultId
   activeReplyTo.value = t?.reply_to || n
-  await loadMessages(n)
-  if (t) markSeen(t)
   conversationPane.value = true
+  await loadMessages()
 }
-usePolling(() => loadThreads(true), 10000)
+usePolling(async () => { await loadThreads(true) }, 10000, { enabled: () => !loading.value })
 
 const filtered = computed(() => {
   const q = search.value.trim().toLowerCase()
@@ -116,14 +135,23 @@ const filtered = computed(() => {
 const activeThread = computed(() => findActive())
 // Sending goes through the modem of the conversation, which has to be in service.
 const activeLabel = computed(() => (activeDevice.value && (modems.labels[activeDevice.value] || activeDevice.value)) || '')
-const canSendHere = computed(() => !modems.loaded || !activeDevice.value || modems.enabled.some(m => m.id === activeDevice.value))
-const sendDevice = () => (activeDevice.value && (modems.list.length > 1 || activeDevice.value !== modems.defaultId) ? activeDevice.value : undefined)
+const isEnabled = (device: string) => modems.enabled.some(m => m.id === device)
+const canSendHere = computed(() => activeThread.value?.device_active !== false && isEnabled(activeDevice.value))
+const pendingHere = computed(() => {
+  const p = sender.pending.value
+  if (p?.device !== activeDevice.value || p.number !== activeReplyTo.value) return null
+  // Never offer a second paid submission while the first one is still in flight or has been accepted.
+  return messages.value.some(m => m.id === p.id && m.status === 'unknown') ? p : null
+})
 function onFilter() {
-  // another list: nothing is open until the first conversation of that list is loaded (read markers are kept)
-  activeNumber.value = ''; activeDevice.value = ''; activeReplyTo.value = ''; messages.value = []; hasMore.value = false; text.value = ''; conversationPane.value = false
-  void loadThreads().then(() => { if (threads.value.length) void selectThread(threads.value[0].number, threads.value[0].device) })
+  closeThread()
+  threads.value = []
+  const current = selection
+  void loadThreads().then(ok => {
+    const first = threads.value[0]
+    if (ok && current === selection && first) void selectThread(first.number, first.device)
+  })
 }
-const conversationPane = ref(false)
 
 function onScroll() {
   const el = scrollEl.value
@@ -155,115 +183,131 @@ function shouldShowDay(i: number) {
 
 const seg = computed(() => estimateSms(text.value))
 const charCount = computed(() => [...text.value].length)
-const canSend = computed(() => !sender.sending.value && canSendHere.value && !!activeReplyTo.value && !!text.value.trim() && !validateSmsBody(text.value) && charCount.value <= 500)
+const canSend = computed(() => !busy.value && canSendHere.value && !!activeReplyTo.value && !!text.value.trim() && !validateSmsBody(text.value) && charCount.value <= 500)
 
-async function confirmSend(number: string, device?: string) {
-  const sim = device && modems.list.length > 1 ? `「${modems.labels[device] || device}」的 SIM 卡` : 'SIM 卡'
-  return ElMessageBox.confirm(`确认使用 ${sim}向 ${number} 发送短信？长短信可能按多条计费。`, '发送短信', { confirmButtonText: '发送', cancelButtonText: '取消', type: 'info' }).then(() => true).catch(() => false)
+async function confirmSend(number: string, device: string) {
+  if (busy.value || !isEnabled(device)) return false
+  const sim = modems.list.length > 1 ? `「${modems.labels[device] || device}」的 SIM 卡` : 'SIM 卡'
+  confirming.value = true
+  try {
+    await ElMessageBox.confirm(`确认使用 ${sim}向 ${number} 发送短信？长短信可能按多条计费。`, '发送短信', { confirmButtonText: '发送', cancelButtonText: '取消', type: 'info' })
+    return isEnabled(device)
+  } catch { return false } finally { confirming.value = false }
 }
-function present(out: any) {
+function present(out: SmsSendOutcome) {
   if (out.error) { ElMessage.error((out.message || '发送失败') + '；请先检查发送记录，避免重复发送'); return }
   const st = out.status
   const detail = out.detail || ''
   if (st === 'submitted' || st === 'delivered') ElMessage.success(detail || '已提交发送')
   else if (st === 'queued') ElMessage.warning(detail || '已进入队列')
   else if (st === 'failed' || st === 'delivery_failed') ElMessage.error(detail || '发送失败')
-  // unknown/sending -> pending block, no toast
+  else ElMessage.warning(detail || '发送结果待核对，请先检查发送记录')
 }
-async function send() {
-  if (!canSend.value) return
-  const numErr = validateSmsNumber(activeReplyTo.value)
+async function send(retry = false) {
+  const pending = retry ? pendingHere.value : null
+  if (retry ? !pending || !canSendHere.value : !canSend.value) return
+  const number = activeReplyTo.value, device = activeDevice.value, current = selection
+  const body = pending?.body ?? text.value.trim()
+  const numErr = validateSmsNumber(number)
   if (numErr) { ElMessage.error(numErr); return }
-  const bodyErr = validateSmsBody(text.value.trim())
+  const bodyErr = validateSmsBody(body)
   if (bodyErr) { ElMessage.error(bodyErr); return }
-  const device = sendDevice()
-  if (!(await confirmSend(activeReplyTo.value, device))) return
-  const body = text.value.trim()
-  const out = await sender.deliver(activeReplyTo.value, body, device)
-  text.value = sender.draft.value?.body ?? ''
+  if (!(await confirmSend(number, device)) || current !== selection) return
+  if (pending && pending !== pendingHere.value) return
+  const out = await sender.deliver(number, body, device)
   present(out)
-  if (!out.error) { await loadMessages(activeNumber.value); await loadThreads(true) }
-}
-async function resendPending() {
-  const r = sender.resend()
-  if (!r) return
-  if (!(await confirmSend(r.number, r.device))) { sender.discard(); return }
-  const out = await sender.deliver(r.number, r.body, r.device)
-  text.value = sender.draft.value?.body ?? ''
-  present(out)
-  if (!out.error) { if (activeNumber.value === r.number || threads.value.some(t => t.reply_to === r.number)) { await loadMessages(activeNumber.value); await loadThreads(true) } }
+  if (current === selection && text.value.trim() === body && !sender.draft.value?.body) text.value = ''
+  await loadThreads(true)
 }
 function onKeydown(e: Event | KeyboardEvent) {
   const ke = e as KeyboardEvent
-  if (ke.key === 'Enter' && !ke.shiftKey) { ke.preventDefault(); void send() }
+  if (ke.key === 'Enter' && !ke.shiftKey && !ke.isComposing) { ke.preventDefault(); void send() }
 }
 const deleting = ref(false)
 function closeThread() {
-  if (activeNumber.value) { try { localStorage.removeItem(seenKeyFor(activeDevice.value, activeNumber.value)) } catch { /* ignore */ } }
+  selection++; messageRequest++
+  msgLoading.value = false; msgErr.value = ''; wasAtBottom.value = true
   activeNumber.value = ''; activeDevice.value = ''; activeReplyTo.value = ''; messages.value = []; hasMore.value = false
   text.value = ''; conversationPane.value = false
 }
 async function deleteMessage(m: any) {
   if (deleting.value || m.status === 'sending') return
+  const current = selection
   const ok = await ElMessageBox.confirm('删除这条短信？删除后无法恢复。', '删除短信',
     { confirmButtonText: '删除', cancelButtonText: '取消', type: 'warning', confirmButtonClass: 'el-button--danger' }).then(() => true).catch(() => false)
-  if (!ok) return
+  if (!ok || current !== selection) return
   deleting.value = true
   try {
     const r = await apiPost('/sms/delete', { ids: [m.id] })
     if (r?.skipped > 0) { ElMessage.warning('这条短信正在提交，暂时不能删除'); return }
-    messages.value = messages.value.filter(x => x.id !== m.id)
+    if (current === selection) messages.value = messages.value.filter(x => x.id !== m.id)
     ElMessage.success('已删除')
-    await loadThreads(true)
-    if (activeNumber.value && !findActive()) closeThread()
+    if (await loadThreads(true) && current === selection && !findActive()) closeThread()
   } catch (e: any) { ElMessage.error(e?.message || '删除失败') } finally { deleting.value = false }
 }
 async function deleteThread() {
-  if (deleting.value || !activeNumber.value) return
+  if (deleting.value || !activeNumber.value || !activeDevice.value) return
+  const current = selection
+  const target = { number: activeNumber.value, device: activeDevice.value, through: deleteThrough(activeThread.value, messages.value) }
   const count = activeThread.value?.count ?? messages.value.length
   const ok = await ElMessageBox.confirm(`删除与 ${activeNumber.value} 的全部 ${count} 条短信？删除后无法恢复。`, '删除会话',
     { confirmButtonText: '删除', cancelButtonText: '取消', type: 'warning', confirmButtonClass: 'el-button--danger' }).then(() => true).catch(() => false)
-  if (!ok) return
+  if (!ok || current !== selection) return
   deleting.value = true
   try {
-    const r = await apiPost('/sms/delete', { number: activeNumber.value, through: deleteThrough(activeThread.value, messages.value), ...(activeDevice.value ? { device: activeDevice.value } : {}) })
+    const r = await apiPost('/sms/delete', target)
     let msg = `已删除 ${r?.deleted ?? 0} 条短信`
     if (r?.skipped > 0) msg += `，${r.skipped} 条正在提交的短信未删除`
     ElMessage.success(msg)
-    await loadThreads(true)
-    if (findActive()) await loadMessages(activeNumber.value)
+    if (!await loadThreads(true) || current !== selection) return
+    if (findActive()) await loadMessages()
     else closeThread()
   } catch (e: any) { ElMessage.error(e?.message || '删除失败') } finally { deleting.value = false }
 }
 
 async function createConversation() {
+  if (busy.value) return
   const numErr = validateSmsNumber(newForm.value.number)
   if (numErr) { ElMessage.error(numErr); return }
   const bodyErr = validateSmsBody(newForm.value.body)
   if (bodyErr) { ElMessage.error(bodyErr); return }
-  const num = newForm.value.number.trim(), body = newForm.value.body
-  const device = modems.multiple ? (newForm.value.device || modems.currentId) : undefined
-  if (!(await confirmSend(num, device))) return
-  newSending.value = true
-  try {
-    const r = await apiPost('/sms/send', { id: draftIdFor(null, num, body, device), number: num, body, ...(device ? { device } : {}) })
-    ElMessage.success(r?.detail || '已提交发送')
-    showNew.value = false
-    newForm.value = { number: '', body: '', device: '' }
-    if (filterDevice.value && device && filterDevice.value !== device) filterDevice.value = ''
+  const { number, body, device } = newForm.value
+  const current = selection
+  if (!isEnabled(device)) { ElMessage.error('请选择启用的模组'); return }
+  if (!(await confirmSend(number.trim(), device)) || !showNew.value) return
+  const out = await sender.deliver(number.trim(), body, device)
+  present(out)
+  if (!['submitted', 'queued', 'delivered'].includes(out.status || '')) {
     await loadThreads(true)
-    const hit = threads.value.find(t => t.last?.id === r?.id)
-    if (hit) await selectThread(hit.number, hit.device)
-  } catch (e: any) { ElMessage.error((e?.message || '发送失败') + '；请先检查发送记录，避免重复发送') } finally { newSending.value = false }
+    return
+  }
+  showNew.value = false
+  newForm.value = { number: '', body: '', device: '' }
+  if (current === selection && filterDevice.value && filterDevice.value !== device) filterDevice.value = ''
+  if (!await loadThreads(true) || current !== selection) return
+  const hit = threads.value.find(t => t.device === device && t.last?.id === out.id)
+  await selectThread(hit?.number || number.trim(), device)
+}
+async function openRoute() {
+  const q = route.query.number, dev = route.query.device
+  if (typeof q !== 'string' || !q) return
+  const device = typeof dev === 'string' && dev ? dev : undefined
+  if (filterDevice.value && device && filterDevice.value !== device) {
+    filterDevice.value = ''
+    void loadThreads()
+  }
+  await selectThread(q, device || filterDevice.value || undefined)
 }
 onMounted(async () => {
-  await loadThreads()
-  const q = route.query.number, dev = typeof route.query.device === 'string' && route.query.device ? route.query.device : undefined
-  if (typeof q === 'string' && q) await selectThread(q, dev)
+  if (!await loadThreads() || activeNumber.value) return
+  if (route.query.number) await openRoute()
   else if (threads.value.length) await selectThread(threads.value[0].number, threads.value[0].device)
 })
-watch(() => route.query.number, async (q) => { if (typeof q === 'string' && q && q !== activeNumber.value) await selectThread(q, typeof route.query.device === 'string' && route.query.device ? route.query.device : undefined) })
-function openNew() { newForm.value.device = modems.currentId; showNew.value = true }
+watch([() => route.query.number, () => route.query.device], openRoute)
+function openNew() {
+  if (!newForm.value.body && !newForm.value.number) newForm.value.device = modems.currentId
+  showNew.value = true
+}
 </script>
 
 <template>
@@ -271,7 +315,7 @@ function openNew() { newForm.value.device = modems.currentId; showNew.value = tr
     <PageHeader title="短信" subtitle="EC20 SIM 卡短信收发与会话记录">
       <template #actions>
         <ModemFilter v-model="filterDevice" :extra="threads.map(t => t.device)" @change="onFilter" />
-        <a href="/api/sms/export.csv" download class="inline-flex"><el-button><el-icon class="mr-1"><ArrowDownload24Regular /></el-icon>导出 CSV</el-button></a>
+        <a :href="'/api/sms/export.csv' + (filterDevice ? `?device=${filterDevice}` : '')" download class="inline-flex"><el-button><el-icon class="mr-1"><ArrowDownload24Regular /></el-icon>导出 CSV</el-button></a>
         <el-button @click="loadThreads()" :loading="loading"><el-icon class="mr-1"><Refresh /></el-icon>刷新</el-button>
       </template>
     </PageHeader>
@@ -299,7 +343,7 @@ function openNew() { newForm.value.device = modems.currentId; showNew.value = tr
         </div>
         <div class="p-3 border-t border-gray-100 dark:border-white/5">
           <div v-if="data?.thread_total > threads.length" class="text-[11px] text-gray-400 mb-2 text-center">仅显示最近 {{ threads.length }} 个会话（共 {{ data.thread_total }} 个）</div>
-          <el-button class="w-full" @click="openNew"><el-icon class="mr-1"><Add24Regular /></el-icon>新建短信</el-button>
+          <el-button class="w-full" :disabled="busy || !modems.loaded" @click="openNew"><el-icon class="mr-1"><Add24Regular /></el-icon>新建短信</el-button>
         </div>
       </div>
       <div class="flex-1 flex flex-col min-w-0" :class="!conversationPane ? 'hidden sm:flex' : 'flex'">
@@ -310,11 +354,11 @@ function openNew() { newForm.value.device = modems.currentId; showNew.value = tr
             <div class="font-bold text-gray-900 dark:text-white">{{ activeNumber }}</div>
             <ModemTag :device="activeDevice" :label="activeThread?.device_label" />
             <span class="text-xs text-gray-400">{{ activeThread?.count || messages.length }} 条</span>
-            <el-button text type="danger" size="small" class="ml-auto" :disabled="deleting" :title="'删除会话'" aria-label="删除会话" @click="deleteThread"><el-icon class="mr-1 sm:mr-1.5"><Delete24Regular /></el-icon><span class="hidden sm:inline">删除会话</span></el-button>
+            <el-button text type="danger" size="small" class="ml-auto" :disabled="deleting || !messages.length" :title="'删除会话'" aria-label="删除会话" @click="deleteThread"><el-icon class="mr-1 sm:mr-1.5"><Delete24Regular /></el-icon><span class="hidden sm:inline">删除会话</span></el-button>
           </div>
-          <div v-if="msgErr" class="p-3"><ErrorState :message="msgErr" @retry="loadMessages(activeNumber)" /></div>
+          <div v-if="msgErr" class="p-3"><ErrorState :message="msgErr" @retry="loadMessages()" /></div>
           <div ref="scrollEl" class="flex-1 overflow-y-auto p-4 space-y-1" @scroll="onScroll">
-            <div v-if="hasMore" class="text-center pb-2"><el-button text size="small" @click="loadMessages(activeNumber, messages[0]?.created)" :loading="msgLoading">加载更多</el-button></div>
+            <div v-if="hasMore" class="text-center pb-2"><el-button text size="small" @click="loadMessages('older')" :loading="msgLoading">加载更多</el-button></div>
             <template v-for="(m, i) in messages" :key="m.id">
               <div v-if="shouldShowDay(i)" class="text-center text-xs text-gray-400 py-2">{{ dayLabel(m.created) }}</div>
               <div class="sms-msg flex mb-2" :class="m.direction === 'out' ? 'justify-end' : 'justify-start'">
@@ -332,19 +376,19 @@ function openNew() { newForm.value.device = modems.currentId; showNew.value = tr
               </div>
             </template>
           </div>
-          <div v-if="sender.pending.value" class="border-t border-amber-200 dark:border-amber-500/20 bg-amber-50/60 dark:bg-amber-500/10 px-4 py-2.5">
-            <div class="text-sm text-amber-800 dark:text-amber-200">{{ sender.pending.value.detail || '发送结果待核对' }}</div>
-            <div class="text-xs text-amber-700 dark:text-amber-300 mt-0.5">请先在会话中核对；确认未送达后可点击“重新发送”</div>
+          <div v-if="pendingHere" class="border-t border-amber-200 dark:border-amber-500/20 bg-amber-50/60 dark:bg-amber-500/10 px-4 py-2.5">
+            <div class="text-sm text-amber-800 dark:text-amber-200">{{ pendingHere.detail || '发送结果待核对' }}</div>
+            <div class="text-xs text-amber-700 dark:text-amber-300 mt-0.5">重试沿用原发送编号。放弃后再发送会按新短信提交，可能重复计费。</div>
             <div class="flex gap-2 mt-2">
-              <el-button size="small" type="warning" plain @click="resendPending">重新发送</el-button>
-              <el-button size="small" text @click="sender.discard()">放弃</el-button>
+              <el-button size="small" type="warning" plain :disabled="busy || !canSendHere" @click="send(true)">重试原请求</el-button>
+              <el-button size="small" text :disabled="busy" @click="sender.discard()">放弃原请求</el-button>
             </div>
           </div>
           <div class="border-t border-gray-100 dark:border-white/5 p-3">
             <div v-if="!canSendHere" class="text-xs text-amber-700 dark:text-amber-300 mb-2">这个会话所属的模组（{{ activeLabel }}）已停用或已移除，不能从这里发送。可以用“新建短信”改用其他模组。</div>
             <div class="flex items-end gap-2">
               <el-input v-model="text" type="textarea" :rows="2" resize="none" placeholder="输入短信内容，Enter 发送" @keydown="onKeydown" :maxlength="500" :disabled="!canSendHere" />
-              <el-button type="primary" :disabled="!canSend" :loading="sender.sending.value" @click="send" class="shrink-0"><el-icon class="mr-1"><Send24Regular /></el-icon>发送</el-button>
+              <el-button type="primary" :disabled="!canSend" :loading="sender.sending.value" @click="send()" class="shrink-0"><el-icon class="mr-1"><Send24Regular /></el-icon>发送</el-button>
             </div>
             <div class="flex justify-between text-[11px] text-gray-400 mt-1.5 px-0.5">
               <span>{{ charCount }} / 500 字 · 约 {{ seg.min === seg.max ? seg.min : seg.min + '–' + seg.max }} 条（按运营商计费）</span>
@@ -356,8 +400,8 @@ function openNew() { newForm.value.device = modems.currentId; showNew.value = tr
     </div>
 
     <el-dialog v-model="showNew" title="新建短信" width="440px" class="glass-modal">
-      <el-form label-width="70px">
-        <el-form-item v-if="modems.multiple" label="模组">
+      <el-form label-width="70px" :disabled="busy">
+        <el-form-item v-if="modems.multiple || !isEnabled(newForm.device)" label="模组">
           <el-select v-model="newForm.device" class="w-full" aria-label="发送模组" data-testid="sms-new-modem">
             <el-option v-for="m in modems.enabled" :key="m.id" :label="m.label" :value="m.id" />
           </el-select>
@@ -367,7 +411,7 @@ function openNew() { newForm.value.device = modems.currentId; showNew.value = tr
       </el-form>
       <template #footer>
         <el-button @click="showNew = false">取消</el-button>
-        <el-button type="primary" :loading="newSending" @click="createConversation">发送</el-button>
+        <el-button type="primary" :loading="busy" @click="createConversation">发送</el-button>
       </template>
     </el-dialog>
   </div>

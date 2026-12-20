@@ -13,6 +13,7 @@ import modems
 import os
 import re
 import select
+import sys
 import termios
 import threading
 import time
@@ -69,6 +70,11 @@ def exchange(command, timeout=3.0, device=None):
     """Send one line to the spare AT port and return the raw reply up to the final result code."""
     fd = os.open(port(device), os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
     try:
+        # The watchdog uses the same port from a separate process.
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ModemBusy('备用 AT 口正被其他操作占用') from None
         tty.setraw(fd)
         attrs = termios.tcgetattr(fd)
         attrs[4] = attrs[5] = termios.B115200
@@ -286,17 +292,23 @@ def network(fresh=False, device=None):
     return {'available': True, 'device': device, **(cached or {}), 'job': _jobs.get(device), 'scan': _scans.get(device)}
 
 
-def _start(kind, message, device, work):
-    with _guard:
-        if running(device):
-            raise ModemBusy('这块模组正在扫描或切换网络，请等它结束')
-        hold = (modems.DATA / 'ec20-repair.lock').open('a')
+def _start(kind, message, device, work, quiet):
+    if running(device):
+        raise ModemBusy('这块模组正在扫描或切换网络，请等它结束')
+    hold = (modems.DATA / 'ec20-repair.lock').open('a')
+    try:
         try:
             fcntl.flock(hold, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            hold.close()
-            raise ModemBusy('自动巡检或修复正在执行，请稍后重试') from None
+            raise ModemBusy('自动巡检或修复等维护任务正在执行，请稍后重试') from None
+        # Re-resolve under the same lock used to disable, remove or rebind a modem.
+        modems.resolve(device)
+        if quiet is None or quiet(device) is not True:
+            raise ModemBusy('有通话或短信任务，或状态未知，暂不能调整网络')
         job = _jobs[device] = {'kind': kind, 'state': 'running', 'message': message, 'started_at': time.time(), 'finished_at': None}
+    except Exception:
+        hold.close()
+        raise
 
     def run():
         try:
@@ -310,11 +322,16 @@ def _start(kind, message, device, work):
             _selection.pop(device, None)
             _cache.pop(device, None)
             hold.close()
-    threading.Thread(target=run, daemon=True).start()
+    try:
+        threading.Thread(target=run, daemon=True).start()
+    except Exception:
+        _jobs.pop(device, None)
+        hold.close()
+        raise
     return job
 
 
-def start_scan(device=None):
+def start_scan(device=None, *, quiet):
     """Ask the modem which networks it can see. It leaves its network for the one to three minutes this takes."""
     device = device or modems.default_id()
 
@@ -324,7 +341,7 @@ def start_scan(device=None):
             raise ModemError('扫描失败：' + (lines[-1] if lines else '没有应答'))
         _scans[device] = {'operators': parse_operators(lines), 'scanned_at': time.time()}
         return '扫描完成，找到 %d 个网络' % len(_scans[device]['operators'])
-    return _start('scan', '正在扫描周围的网络，通常需要一到三分钟…', device, work)
+    return _start('scan', '正在扫描周围的网络，通常需要一到三分钟…', device, work, quiet)
 
 
 def _apply(command, device):
@@ -333,7 +350,7 @@ def _apply(command, device):
         raise ModemError(lines[-1] if lines else '没有应答')
 
 
-def start_data(on, device=None):
+def start_data(on, device=None, *, quiet):
     """Open or close the modem's own data session. The router's wwan interface stays down and firewalled
     either way, so neither the router nor the LAN can send anything through it. Not stored: after a restart
     the modem and the network decide again whether the session is up."""
@@ -350,10 +367,10 @@ def start_data(on, device=None):
         except ModemError as error:
             raise ModemError(('模组没有建立数据连接（%s）' if on else '模组没有断开数据连接（%s）') % error) from None
         return '数据连接已建立' if on else '数据连接已断开'
-    return _start('data', '正在建立数据连接…' if on else '正在断开数据连接…', device, work)
+    return _start('data', '正在建立数据连接…' if on else '正在断开数据连接…', device, work, quiet)
 
 
-def start_select(value, device=None):
+def start_select(value, device=None, *, quiet):
     """Change any of: operator ('auto', or a PLMN with an optional act), rat, roaming.
     An operator the modem cannot register on is not kept: the modem goes back to automatic selection."""
     device = device or modems.default_id()
@@ -390,7 +407,7 @@ def start_select(value, device=None):
                     raise ModemError('没有注册上所选的运营商（%s）；恢复自动选网也没有成功，请再点一次“恢复自动”' % error) from None
                 raise ModemError('没有注册上所选的运营商（%s），已恢复自动选网' % error) from None
         return '设置已写入模组'
-    return _start('select', '正在写入设置并等待模组重新驻网，最长三分钟…', device, work)
+    return _start('select', '正在写入设置并等待模组重新驻网，最长三分钟…', device, work, quiet)
 
 
 # ---------- AT console (2.4) ----------
@@ -412,9 +429,9 @@ def check(text):
         raise ValueError('控制台一次只执行一条 AT+ 开头的命令（另外支持 AT、ATI、AT&V）')
     if name and (name[1] in REFUSED or re.search(r'\+QCFG="(USBNET|USBCFG)",', norm)):
         raise ValueError('控制台不执行这条命令：它会关机、刷机、恢复出厂、改写模组标识、改变 USB 模式，或让串口停在等待输入的状态')
-    if name and name[1] == 'COPS' and not norm.endswith('COPS?'):
+    if name and name[1] == 'COPS' and norm != 'AT+COPS?':
         raise ValueError('扫描和选网最长需要三分钟，请使用“选择网络”')
-    return text, not name or (norm.endswith('?') and not norm.endswith('=?'))
+    return text, not name or bool(re.fullmatch(r'AT\+[A-Z0-9]+\?', norm))
 
 
 def console(text, timeout=10, device=None):
@@ -440,3 +457,21 @@ def console(text, timeout=10, device=None):
             pass
         raise ModemError(str(error) if isinstance(error, ModemError) else '备用 AT 口打不开（模组可能正在重启）') from None
     return {'command': text, 'lines': lines, 'ok': lines[-1:] == ['OK'], 'ms': round((time.monotonic() - started) * 1000)}
+
+
+def reboot(device):
+    """The caller holds the repair lock and has checked this modem's call and SMS queues."""
+    device = modems.resolve(device)
+    if not available(device):
+        raise ModemError('没有可用的备用 AT 口，无法重启模组')
+    if send('AT+CFUN=1,1', 8.0, device)[-1:] != ['OK']:
+        raise ModemError('模组未确认重启')
+
+
+if __name__ == '__main__':
+    if len(sys.argv) != 3 or sys.argv[1] != 'reboot' or not modems.MODEM_ID.fullmatch(sys.argv[2]):
+        sys.exit('usage: modem.py reboot <device>')
+    try:
+        reboot(sys.argv[2])
+    except (OSError, ValueError, ModemError) as error:
+        sys.exit(str(error))

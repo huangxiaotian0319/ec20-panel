@@ -111,8 +111,8 @@ class FakeCLI:
         name = scenario()
         if name == 'offline':
             raise RuntimeError('Asterisk 暂未就绪，请稍后刷新')
-        if re.fullmatch(r'quectel restart gracefully quectel[0-9]|quectel cmd quectel[0-9] AT\+CFUN=1,1', command):
-            self._repair(command, name)
+        if re.fullmatch(r'quectel restart gracefully quectel[0-9]', command):
+            self.repair(command.split()[-1])
             return ''
         if command in ('module reload res_pjsip.so', 'dialplan reload', 'quectel reload gracefully'):
             return ''
@@ -137,13 +137,14 @@ class FakeCLI:
         path.write_text(json.dumps(data))
         return 'Updated database successfully' if words[1] == 'put' else 'Database entry removed.'
 
-    def _repair(self, command, name):
+    def repair(self, device, reboot=False):
+        name = scenario()
         if name == 'unregistered':
             timer = threading.Timer(8.0, lambda: SCENARIO_PATH.write_text('healthy\n'))
             timer.daemon = True
             timer.start()
-        elif name == 'healthy' and 'AT+CFUN' in command:
-            self.cfun_until[command.split()[2]] = time.monotonic() + 20.0
+        elif name == 'healthy' and reboot:
+            self.cfun_until[device] = time.monotonic() + 20.0
 
     def _answer(self, command, name):
         if command.startswith('quectel show device state quectel'):
@@ -620,6 +621,7 @@ def main():
     modems.sync()
 
     fake = FakeCLI()
+    modem.reboot = lambda device: fake.repair(device, reboot=True)
     server.cli = fake
     diagnostics.configure(fake, sms)
     calls.configure(fake, sms)

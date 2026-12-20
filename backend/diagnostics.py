@@ -1,5 +1,6 @@
 import eventlog
 import fcntl
+import modem
 import modems
 import json
 import os
@@ -42,7 +43,13 @@ def write_json(path, value):
 
 
 def fields(text):
-    return {k.strip(): v.strip() for line in text.splitlines() if ':' in line for k, v in [line.split(':', 1)]}
+    result = {}
+    for line in text.splitlines():
+        key, sep, value = line.partition(':')
+        if sep:
+            key = key.strip()
+            result[key] = value.strip() if key not in result else ''
+    return result
 
 
 def number(value):
@@ -54,17 +61,37 @@ def recoveries_path(device):
     return DATA / ('watchdog-recoveries' if device == 'quectel0' else 'watchdog-recoveries-' + device)
 
 
+def own_channels(text, active, device):
+    """A truncated, duplicated or failed second CLI read cannot establish which modem is idle."""
+    names = set()
+    for line in text.splitlines():
+        parts = line.split('!')
+        name = parts[0]
+        if len(parts) < 14 or not parts[-1] or not re.fullmatch(r'[^/\s]+/\S+', name):
+            return None
+        if name.startswith('Quectel/') and not re.fullmatch(r'Quectel/quectel[0-9]-\S+', name):
+            return None
+        if name in names:
+            return None
+        names.add(name)
+    if len(names) != active:
+        return None
+    return sum(name.startswith('Quectel/' + device + '-') for name in names)
+
+
 def probe(device='quectel0'):
     errors = []
     try:
         f = fields(CLI('quectel show device state ' + device))
+        if f.get('Device') != device:
+            raise ValueError('unexpected modem')
     except Exception:
         f = {}
         errors.append('无法读取模块通道')
     try:
         raw = CLI('core show channels count')
-        active = re.search(r'(?m)^(\d+) active channels?$', raw)
-        active = int(active[1]) if active else None
+        counts = re.findall(r'(?m)^(\d+) active channels?$', raw)
+        active = int(counts[0]) if len(counts) == 1 else None
     except Exception:
         active = None
         errors.append('无法读取通话状态')
@@ -73,9 +100,11 @@ def probe(device='quectel0'):
     own = active
     if active and len(modems.ids()) > 1:
         try:
-            own = sum(line.startswith('Quectel/' + device + '-') for line in CLI('core show channels concise').splitlines())
+            own = own_channels(CLI('core show channels concise'), active, device)
         except Exception:
             own = None
+        if own is None:
+            errors.append('无法确认通话所属的模组')
     try:
         contacts = CLI('pjsip show contacts')
         registered = len(re.findall(r'(?m)^\s*Contact:\s+\d+/sip:', contacts))
@@ -86,7 +115,9 @@ def probe(device='quectel0'):
     except Exception:
         sms_health = {}
         errors.append('无法读取短信服务')
-    safe = own == 0 and all(number(f.get(k)) == 0 for k in ('Calls/Channels', 'Tasks in queue', 'Commands in queue'))
+    safe = (own == 0 and f.get('State') in ('Free', 'Not connected', 'GSM not registered')
+            and all(f.get(k) in ('Yes', 'No') for k in ('Voice', 'SMS'))
+            and all(number(f.get(k)) == 0 for k in ('Calls/Channels', 'Tasks in queue', 'Commands in queue')))
     ready = f.get('State') == 'Free' and f.get('Voice') == 'Yes' and f.get('SMS') == 'Yes'
     return {'state': f.get('State', 'Unknown'), 'registration': f.get('GSM Registration Status', 'Unknown'),
             'signal': f.get('RSSI', 'Unknown'), 'provider': f.get('Provider Name', 'Unknown'),
@@ -175,17 +206,26 @@ def _named(device, text):
     return modems.label(device) + '：' + text if modems.multiple() else text
 
 
-def start_repair(reboot_only=False, device=None):
-    device = device or modems.default_id()
+def repair_lock(*, shared=False):
+    """Maintenance needs exclusive access. SMS submissions can share the lock with one another."""
     lock = (DATA / 'ec20-repair.lock').open('a')
     try:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise RepairConflict('自动巡检或修复正在执行，请稍后重试')
+        fcntl.flock(lock, (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | fcntl.LOCK_NB)
+    except BlockingIOError:
+        lock.close()
+        raise RepairConflict('自动巡检、短信或维护任务正在执行，请稍后重试') from None
+    return lock
+
+
+def start_repair(reboot_only=False, device=None):
+    lock = repair_lock()
+    try:
+        device = modems.resolve(device)
         p = status(force=True, device=device)
         if not p['safe_to_repair']:
             raise RepairConflict('存在通话、短信任务，或状态不明；为避免中断业务，暂不修复')
+        if reboot_only and not modem.available(device):
+            raise RepairConflict('没有可用的备用 AT 口，无法重启模组')
         ident = uuid.uuid4().hex
         if p['ready'] and not reboot_only:
             update_job(ident, 'success', '检查完成：电话和短信通道已就绪，无需重启。实际通话和短信送达仍需测试。', device)
@@ -226,24 +266,28 @@ def repair_worker(ident, lock, incident, reboot_only=False, device='quectel0'):
         if not status(force=True)['safe_to_repair']:
             update_job(ident, 'deferred', '检测到新的通话或短信任务，已停止修复，请稍后重试')
             return
-        stages = [('quectel restart gracefully ' + device, 45, '正在重新连接电话短信通道…'),
-                  ('quectel cmd ' + device + ' AT+CFUN=1,1', 120, '通道尚未恢复，正在重启模块并等待重新驻网…')]
-        if reboot_only:
-            stages = [('quectel cmd ' + device + ' AT+CFUN=1,1', 120, '正在软重启 EC20 模块并等待重新驻网…')]
-        for command, seconds, message in stages:
+        stages = [] if reboot_only else [('channel', 45, '正在重新连接电话短信通道…')]
+        stages.append(('modem', 120, '正在软重启 EC20 模块并等待重新驻网…'))
+        for action, seconds, message in stages:
             if not status(force=True)['safe_to_repair']:
                 update_job(ident, 'deferred', '通道正在处理任务或状态不明，已停止后续恢复操作')
                 return
+            if action == 'modem' and not modem.available(device):
+                update_job(ident, 'deferred', '没有可用的备用 AT 口，已暂缓重启模组')
+                return
             update_job(ident, 'running', message)
-            journal('modem' if 'CFUN' in command else 'channel', message, source='manual', ident=incident)
-            CLI(command)
+            journal(action, message, source='manual', ident=incident, device=device)
+            if action == 'channel':
+                CLI('quectel restart gracefully ' + device)
+            else:
+                modem.reboot(device)
             started = time.monotonic()
             until = started + seconds
             while time.monotonic() < until:
                 time.sleep(5)
                 p = status(force=True)
-                if p['ready'] and (not reboot_only or time.monotonic() - started >= 15):
-                    journal('recovered', '检测确认电话短信通道恢复就绪；实际业务仍需测试', result='verified', source='manual', ident=incident)
+                if p['ready'] and (action != 'modem' or time.monotonic() - started >= 15):
+                    journal('recovered', '检测确认电话短信通道恢复就绪；实际业务仍需测试', result='verified', source='manual', ident=incident, device=device)
                     update_job(ident, 'success', '电话和短信通道已恢复就绪。请拨打 10086 并发送测试短信，确认实际业务。')
                     notify(ident+'-success', 'EC20 修复完成', _named(device, '电话和短信通道已恢复就绪，蜂窝上网保持关闭。'))
                     return

@@ -58,8 +58,8 @@ describe('nextSendDraft', () => {
       expect(out.id).not.toBe(id)
     }
   })
-  it('keeps text but rotates id on failed', () => {
-    const out = nextSendDraft({ id, text: 'hi' }, { status: 'failed' })
+  it.each(['failed', 'delivery_failed'])('keeps text but rotates id on %s', status => {
+    const out = nextSendDraft({ id, text: 'hi' }, { status })
     expect(out.text).toBe('hi')
     expect(out.id).not.toBe(id)
   })

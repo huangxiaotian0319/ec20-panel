@@ -57,6 +57,15 @@ def enabled():
         return False
 
 
+def recorded_devices():
+    """Both connected legs and unsuccessful dial attempts can still refer to a removed modem."""
+    if not CDR_DB.exists():
+        return set()
+    with connect() as c:
+        return {row[0] for column in ('channel', 'dstchannel', 'lastdata') for row in c.execute(
+            f"SELECT DISTINCT substr({column},9,8) FROM cdr WHERE {column} LIKE 'Quectel/quectel%'")}
+
+
 def _state_path():
     return DATA / 'panel-calls.json'
 

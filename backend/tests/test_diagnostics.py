@@ -10,7 +10,7 @@ class SMS:
 class CLI:
  def __init__(self):self.calls=0;self.state='Free';self.actions=[]
  def __call__(self,c):
-  if c=='quectel show device state quectel0':return f'State : {self.state}\nVoice : Yes\nSMS : Yes\nIMSI : 123456789\nGSM Registration Status : Registered, home network\nCalls/Channels : {self.calls}\nTasks in queue : 0\nCommands in queue : 0\n'
+  if c=='quectel show device state quectel0':return f'Device : quectel0\nState : {self.state}\nVoice : Yes\nSMS : Yes\nIMSI : 123456789\nGSM Registration Status : Registered, home network\nCalls/Channels : {self.calls}\nTasks in queue : 0\nCommands in queue : 0\n'
   if c=='core show channels count':return f'{self.calls} active channels\n'
   if c=='pjsip show contacts':return ' Contact: 1001/sip:1001@test'
   self.actions.append(c);self.state='Free';return 'scheduled'
@@ -48,9 +48,10 @@ with tempfile.TemporaryDirectory() as tmp:
  class InlineThread:
   def __init__(self,target,args,**kw):self.target,self.args=target,args
   def start(self):self.target(*self.args)
- with patch.object(d,'notify'),patch.object(d.threading,'Thread',InlineThread),patch.object(d.time,'sleep'),patch.object(d.time,'monotonic',clock):
+ with patch.object(d,'notify'),patch.object(d.threading,'Thread',InlineThread),patch.object(d.time,'sleep'),patch.object(d.time,'monotonic',clock),patch.object(d.modem,'available',return_value=True),patch.object(d.modem,'reboot') as reboot:
   assert d.start_repair(reboot_only=True)['state']=='success'
- assert cli.actions==['quectel cmd quectel0 AT+CFUN=1,1']
+ assert not cli.actions
+ reboot.assert_called_once_with('quectel0')
  row=d.eventlog.query()['items'][0]
  assert row['reason_code']=='manual_operation' and row['status']=='recovered'
  assert [a['action'] for a in row['actions']]==['manual','modem','recovered']

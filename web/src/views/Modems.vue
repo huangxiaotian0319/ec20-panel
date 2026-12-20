@@ -165,11 +165,11 @@ function view(m: Modem) { modems.select(m.id); void router.push('/device') }
             <el-tooltip :disabled="!(m.enabled && modems.enabled.length === 1)" content="至少要保留一块启用的模组" placement="top">
               <span><el-button size="small" :type="m.enabled ? 'warning' : 'primary'" plain :disabled="m.enabled && modems.enabled.length === 1" :loading="busy === m.id + 'toggle'" @click="toggle(m)">{{ m.enabled ? '停用' : '启用' }}</el-button></span>
             </el-tooltip>
-            <el-button v-if="modems.list.length > 1" size="small" type="danger" plain :loading="busy === m.id + 'remove'" @click="remove(m)"><el-icon class="mr-1"><Delete24Regular /></el-icon>移除</el-button>
+            <el-button v-if="modems.list.length > 1" size="small" type="danger" plain :disabled="m.enabled && modems.enabled.length === 1" :loading="busy === m.id + 'remove'" @click="remove(m)"><el-icon class="mr-1"><Delete24Regular /></el-icon>移除</el-button>
           </div>
         </div>
       </div>
-      <p class="text-xs text-gray-400 mt-4 leading-relaxed">添加、启用、停用和移除模组需要当前没有通话；改名称和响铃分机随时可以。自动巡检分别检查每块模组，一块异常时只恢复它自己，不打断其他模组上的通话。</p>
+      <p class="text-xs text-gray-400 mt-4 leading-relaxed">添加、启停、移除模组或调整串口时，所有模组都不能有通话、短信或维护任务；改名称和响铃分机随时可以。自动巡检分别检查每块模组，一块异常时只恢复它自己，不打断其他模组上的通话。</p>
     </template>
 
     <el-dialog v-model="dlg" :title="found ? '添加模组' : `编辑 ${target?.label || ''}`" width="480px" class="glass-modal">

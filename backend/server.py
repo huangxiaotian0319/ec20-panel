@@ -275,7 +275,15 @@ def apply_modems(driver=True, restart=None):
     if restart and restart in modems.ids():
         cli('quectel restart gracefully ' + restart)
     sync_lines(reload=True)
-    sync_incoming(load(), reload=True)
+    items = load()
+    sync_incoming(items, reload=True)
+    # Disabled lines can come back. Forget only removed lines, after all reloads succeeded.
+    configured = {m['id'] for m in modems.load()}
+    if any('line' in e and e['line'] not in configured for e in items):
+        for e in items:
+            if e.get('line') not in configured:
+                e.pop('line', None)
+        atomic(DATA / 'panel-extensions.json', json.dumps(items, ensure_ascii=False))
     return changed
 
 def watch_modems():

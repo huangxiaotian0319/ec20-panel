@@ -37,7 +37,7 @@ if [ "$present" = 0 ]; then
   done
 fi
 cron=0
-if crontab -l | grep -q '^[^#].*watchdog-run.sh'; then
+if crontab -l | grep -v '^[[:space:]]*#' | grep -qF 'watchdog-run.sh'; then
   pidof crond >/dev/null && cron=1
 fi
 enabled=1
@@ -64,6 +64,9 @@ fi
 if [ -n "$first" ]; then
   stamp=${first%% *}
   kind=${first#* }
+elif [ -e "$BASE/data/panel-modems.list" ] || [ -e "$BASE/data/panel-modems.json" ]; then
+  stamp=0
+  kind=unknown
 else
   result "$RUN/status"
 fi

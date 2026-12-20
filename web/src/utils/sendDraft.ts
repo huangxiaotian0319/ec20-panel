@@ -34,6 +34,7 @@ export function nextSendDraft(draft: SendDraft, outcome: SendOutcome): SendDraft
     case 'delivered':
       return { id: newSmsId(), text: '' }
     case 'failed':
+    case 'delivery_failed':
       return { id: newSmsId(), text: draft.text }
     default:
       return { id: draft.id, text: draft.text }

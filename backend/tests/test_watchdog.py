@@ -129,7 +129,8 @@ def did(entries, kind):
 
 
 def commands(entries):
-    return [e['command'] for e in did(entries, 'cli')] + ['docker restart ' + e['container'] for e in did(entries, 'restart')]
+    return ([e['command'] for e in did(entries, 'cli')] + ['spare reboot ' + e['device'] for e in did(entries, 'reboot')]
+            + ['docker restart ' + e['container'] for e in did(entries, 'restart')])
 
 
 class WatchdogTests(unittest.TestCase):
@@ -158,7 +159,7 @@ class WatchdogTests(unittest.TestCase):
         # the next minutes: failures build up again, but nothing is done during the 10 minute cooldown
         waiting = [g.tick() for _ in range(4)]
         self.assertEqual(([commands(w) for w in waiting], [did(w, 'notify') for w in waiting], g.status()), ([[]] * 4, [[]] * 4, 'unhealthy: recovery cooldown'))
-        self.assertEqual(commands(g.tick(360)), ['quectel cmd quectel0 AT+CFUN=1,1'])
+        self.assertEqual(commands(g.tick(360)), ['spare reboot quectel0'])
         self.assertEqual([commands(g.tick()) for _ in range(2)], [[], []])
         self.assertEqual(commands(g.tick(480)), ['docker restart asterisk-ec20-lan'])
         [g.tick() for _ in range(2)]
@@ -222,7 +223,7 @@ class WatchdogTests(unittest.TestCase):
         self.assertEqual((g.status(), g.status('quectel1')), ('busy-or-unknown: recovery deferred', 'recovery-requested: channel (not yet verified)'))
         self.assertEqual(((g.base / 'data/watchdog-recoveries-quectel1').read_text(), (g.base / 'data/watchdog-recoveries').exists()), ('%d channel\n' % g.now, False))
         self.assertTrue([j for j in did(runs[0], 'journal') if j['args'][:3] == ['observe', '--device', 'quectel1']])
-        self.assertEqual([commands(g.tick()), commands(g.tick()), commands(g.tick(480))], [[], [], ['quectel cmd quectel1 AT+CFUN=1,1']])
+        self.assertEqual([commands(g.tick()), commands(g.tick()), commands(g.tick(480))], [[], [], ['spare reboot quectel1']])
         # the last stage restarts the service for everyone: not while the other modem is in a call
         self.assertEqual([commands(g.tick()), commands(g.tick())], [[], []])
         held = g.tick(480)
@@ -231,16 +232,18 @@ class WatchdogTests(unittest.TestCase):
         g.world['channels'] = []
         g.world['devices']['quectel0']['tasks'] = 1        # ... nor while it sends an SMS
         self.assertEqual(commands(g.tick()), [])
+        g.world['devices']['quectel0'] = {'state': 'SMS'}
+        self.assertEqual(commands(g.tick()), [])
         g.world['devices']['quectel0'] = {}
         self.assertEqual(commands(g.tick()), ['docker restart asterisk-ec20-lan'])
         g.world['devices']['quectel1'] = {}
         back = g.tick()
         self.assertEqual([(n['id'][-19:], n['title']) for n in did(back, 'notify')], [('-quectel1-recovered', 'EC20 已恢复（副卡）')])
-        self.assertEqual(g.incidents(), [('quectel1', 'recovered', 'channel_disconnected', 5)])
+        self.assertEqual(g.incidents(), [('quectel1', 'recovered', 'channel_disconnected', 6)])
         self.assertIn(('quectel1', 'deferred', 'waiting'), g.actions())
         # everything that was ever sent to the driver named the second modem
         sent = [c for e in [json.loads(line) for line in g.log.read_text().splitlines()] for c in commands([e])]
-        self.assertEqual(sent, ['quectel restart gracefully quectel1', 'quectel cmd quectel1 AT+CFUN=1,1', 'docker restart asterisk-ec20-lan'])
+        self.assertEqual(sent, ['quectel restart gracefully quectel1', 'spare reboot quectel1', 'docker restart asterisk-ec20-lan'])
 
     def test_two_modems_own_activity_and_unknown(self):
         g = self.gateway([('quectel0', '1-4', '模组 1'), ('quectel1', '1-5', '')])
@@ -253,6 +256,37 @@ class WatchdogTests(unittest.TestCase):
         del g.world['devices']['quectel1']
         runs = [g.tick() for _ in range(3)]
         self.assertEqual(([commands(r) for r in runs], [n['title'] for n in did(runs[2], 'notify')], g.status('quectel1')), ([[]] * 3, ['EC20 模块异常（quectel1）'], 'unknown: recovery deferred'))
+
+    def test_invalid_channel_ownership_never_triggers_repair(self):
+        g = self.gateway([('quectel0', '1-4', ''), ('quectel1', '1-5', '')])
+        g.world['devices']['quectel1'] = {'state': 'Not connected'}
+        for channels in (['No such command'], [SIP, ''], [SIP, SIP]):
+            g.world['channels'] = channels
+            self.assertEqual((commands(g.tick()), g.status('quectel1')), ([], 'unknown: recovery deferred'))
+        g.world['channels'] = []
+        g.world['devices']['quectel1'] = {'state': 'Unknown'}
+        self.assertEqual((commands(g.tick()), g.status('quectel1')), ([], 'unknown: recovery deferred'))
+        g.world['devices']['quectel1'] = {'state': 'SMS'}
+        self.assertEqual((commands(g.tick()), g.status('quectel1')), ([], 'busy-or-unknown: recovery deferred'))
+
+    def test_incomplete_or_conflicting_device_state_never_triggers_repair(self):
+        g = self.gateway()
+        for fields in ({'voice': ''}, {'sms': '?'}, {'tasks': '0:1'}, {'calls': '0\nCalls/Channels : '}):
+            g.world['devices']['quectel0'] = {'state': 'Not connected', **fields}
+            self.assertEqual((commands(g.tick()), g.status()), ([], 'unknown: recovery deferred'), fields)
+
+    def test_empty_registry_is_not_a_legacy_gateway(self):
+        g = self.gateway()
+        (g.base / 'data/panel-modems.list').write_text('')
+        self.assertEqual((commands(g.tick()), g.status()), ([], None))
+
+    def test_spare_port_failure_does_not_use_driver_for_at(self):
+        g = self.gateway()
+        g.world['devices']['quectel0'] = {'state': 'Not connected', 'spare': False}
+        for _ in range(5):
+            g.tick()
+        self.assertEqual(commands(g.tick(480)), ['spare reboot quectel0'])
+        self.assertEqual(g.status(), 'unhealthy: modem reboot not confirmed')
 
     def test_two_modems_container_stopped(self):
         g = self.gateway([('quectel0', '1-4', '模组 1'), ('quectel1', '1-5', '副卡')])

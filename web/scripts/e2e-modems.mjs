@@ -144,12 +144,53 @@ try {
   await choose(page, page.locator('[data-testid="sms-new-modem"]'), '副卡')
   await page.fill('.el-dialog:visible input[placeholder="+8613800138000"]', '10086')
   await page.fill('.el-dialog:visible textarea', 'CXYE')
-  await page.locator('.el-dialog:visible button', { hasText: '发送' }).click(); await sleep(400)
-  assert(await page.locator('.el-message-box').innerText().then(t => t.includes('「副卡」')), 'confirmation names the SIM card that will send')
-  await confirm(page, '发送'); await sleep(1500)
+  const attempts = []
+  await page.route('**/api/sms/send', async route => {
+    const payload = route.request().postDataJSON()
+    attempts.push(payload)
+    if (attempts.length === 1) return route.abort()
+    if (attempts.length === 2) return route.fulfill({ json: { id: payload.id, status: 'failed', detail: '模块发送失败' } })
+    await route.continue()
+  })
+  const submitNew = async () => {
+    await page.locator('.el-dialog:visible button', { hasText: '发送' }).click()
+    await page.locator('.el-message-box:visible').waitFor()
+    assert(await page.locator('.el-message-box:visible').innerText().then(t => t.includes('「副卡」')), 'confirmation names the SIM card that will send')
+    await confirm(page, '发送')
+  }
+  await submitNew()
+  await submitNew()
+  assert(attempts[0].id === attempts[1].id, 'retry after a lost new-message response keeps the id')
+  assert(await page.locator('.el-message--error', { hasText: '模块发送失败' }).count() === 1 &&
+    await page.locator('.el-dialog:visible textarea').inputValue() === 'CXYE', 'failed submission shows an error and preserves the draft')
+  await submitNew()
+  await page.unroute('**/api/sms/send')
+  assert(attempts[2].id !== attempts[1].id && attempts.every(a => a.device === 'quectel1'), 'retry after a confirmed failure has a new id on the original modem')
+  await sleep(1500)
   assert(await page.locator('.sms-thread').count() === before + 1, '10086 on the second modem is a conversation of its own')
   assert(await page.locator('.sms-thread', { hasText: '10086' }).count() === 2, 'the same number appears once per modem')
   assert(sql('data/panel-sms.sqlite3', "SELECT device FROM messages WHERE body='CXYE'") === 'quectel1', 'the message was sent through the second modem')
+  // Hold the first modem's response until after switching back to the same number on the other SIM.
+  let release
+  const hold = new Promise(resolve => { release = resolve })
+  const slow = '**/api/sms/messages?*device=quectel0*'
+  await page.route(slow, async route => {
+    const response = await route.fetch()
+    await hold
+    await route.fulfill({ response })
+  })
+  const threads = page.locator('.sms-thread', { hasText: '10086' })
+  const delayed = page.waitForRequest(slow)
+  await threads.filter({ hasText: '模组 1' }).click()
+  await delayed
+  await threads.filter({ hasText: '副卡' }).click()
+  await page.locator('.sms-bubble-out', { hasText: 'CXYE' }).waitFor()
+  const finished = page.waitForResponse(slow)
+  release()
+  await finished
+  await page.unroute(slow)
+  await sleep(300)
+  assert(await page.locator('.sms-msg').count() === 1 && await page.locator('.sms-bubble-out', { hasText: 'CXYE' }).count() === 1, 'a late response cannot replace the current conversation')
   // a message arrives on the second SIM
   sql('data/panel-sms.sqlite3', "INSERT INTO messages (id, direction, number, body, created, status, detail, bark_status, device) VALUES (lower(hex(randomblob(16))), 'in', '10086', '您的余额为 23.50 元', strftime('%s','now'), 'received', '', 'disabled', 'quectel1')")
   await sleep(11000)
@@ -157,16 +198,46 @@ try {
   await page.fill('textarea[placeholder="输入短信内容，Enter 发送"]', 'CXLL'); await page.locator('.ui-card button', { hasText: '发送' }).click(); await sleep(400)
   await confirm(page, '发送'); await sleep(1200)
   assert(sql('data/panel-sms.sqlite3', "SELECT device FROM messages WHERE body='CXLL' AND direction='out' ORDER BY created DESC LIMIT 1") === 'quectel1', 'a reply leaves through the modem of the conversation')
+  const retries = []
+  await page.route('**/api/sms/send', async route => {
+    const { id } = route.request().postDataJSON()
+    if (!/^[a-f0-9]{32}$/.test(id)) throw new Error('invalid SMS id')
+    retries.push(id)
+    if (retries.length === 1) {
+      sql('data/panel-sms.sqlite3', `INSERT INTO messages(id,direction,number,body,created,status,device) VALUES('${id}','out','10086','RETRY',strftime('%s','now'),'unknown','quectel1')`)
+      return route.fulfill({ json: { id, status: 'unknown' } })
+    }
+    sql('data/panel-sms.sqlite3', "UPDATE messages SET status='submitted' WHERE body='RETRY'")
+    await route.continue()
+  })
+  const reply = page.locator('textarea[placeholder="输入短信内容，Enter 发送"]')
+  await reply.fill('RETRY')
+  await reply.press('Enter')
+  await confirm(page, '发送')
+  await page.getByRole('button', { name: '重试原请求' }).click()
+  await confirm(page, '发送')
+  await page.unroute('**/api/sms/send')
+  assert(retries.length === 2 && retries[0] === retries[1] && await reply.inputValue() === '' &&
+    sql('data/panel-sms.sqlite3', "SELECT count(*) FROM messages WHERE body='RETRY'") === '1', 'an uncertain reply retries the same id and resolves to one submitted SMS')
   await sleep(3500)
   await shot(page, 'sms-light-desktop')
   await choose(page, page.locator('[data-testid="modem-filter"]'), '副卡'); await sleep(1200)
   assert(await page.locator('.sms-thread').count() === 1 && await page.locator('.sms-thread').innerText().then(t => t.includes('10086')), 'filter: only the conversations of the second modem')
+  assert(await page.locator('a[href="/api/sms/export.csv?device=quectel1"]').count() === 1, 'export uses the selected modem')
   await choose(page, page.locator('[data-testid="modem-filter"]'), '全部模组'); await sleep(1200)
   assert(await page.locator('.sms-thread').count() === before + 1, 'filter: every modem again')
   const down = page.waitForEvent('download')
   await page.locator('a[href="/api/sms/export.csv"]').click()
   const csv = readFileSync(await (await down).path(), 'utf8')
   assert(csv.split('\n')[0].trim().endsWith(',模组') && csv.includes(',副卡'), 'CSV export has a modem column')
+
+  step('older SMS with equal timestamps')
+  sql('data/panel-sms.sqlite3', "WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<51) INSERT INTO messages(id,direction,number,body,created,status,device) SELECT printf('%032x',n),'in','10086','PAGE-'||n,strftime('%s','now'),'received','quectel0' FROM seq")
+  await threads.filter({ hasText: '模组 1' }).click()
+  await page.locator('button', { hasText: '加载更多' }).click()
+  await page.locator('.sms-bubble-in', { hasText: /^PAGE-1$/ }).waitFor()
+  const batch = await page.locator('.sms-bubble-in', { hasText: 'PAGE-' }).allTextContents()
+  assert(batch.length === 51 && batch.every((b, i) => b === `PAGE-${i + 1}`), 'same-second pagination has neither a gap nor a duplicate')
 
   step('calls and incidents per modem')
   const now = Math.floor(Date.now() / 1000)
