@@ -26,4 +26,4 @@ rm -rf "$STAGE/s/backend/.devdata" "$STAGE/s/backend/dev_server.py"
 find "$STAGE/s" -name __pycache__ -type d -prune -exec rm -rf {} +
 COPYFILE_DISABLE=1 tar --no-xattrs -C "$STAGE/s" -czf "$STAGE/stage.tgz" .
 # Keep earlier staging directories intact, including the updater needed for rollback.
-ssh "$TARGET" "set -e; stage=\$(mktemp -d /tmp/ec20-stage.XXXXXX); echo \"staged at \$stage\"; tar -xzf - -C \"\$stage\"; EC20_BASE='$BASE' sh \"\$stage/deploy/$ACTION.sh\" \"\$stage\"" < "$STAGE/stage.tgz"
+ssh "$TARGET" "set -e; stage=\$(mktemp -d /tmp/ec20-stage.XXXXXX); echo \"staged at \$stage\"; tar -xozf - -C \"\$stage\"; EC20_BASE='$BASE' sh \"\$stage/deploy/$ACTION.sh\" \"\$stage\"" < "$STAGE/stage.tgz"

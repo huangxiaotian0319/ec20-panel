@@ -44,5 +44,10 @@ test -s "$bundle/www/index.html"
 name="ec20-panel-$version"
 mv "$bundle" "$work/$name"
 mkdir -p dist
-COPYFILE_DISABLE=1 tar --no-xattrs -czf "dist/$name.tar.gz" -C "$work" "$name"
+# A root extraction on OpenWrt must not assign files to the build machine's user.
+case "$(tar --version)" in
+  *bsdtar*) set -- --uid 0 --gid 0 --uname root --gname root ;;
+  *) set -- --owner=0 --group=0 --numeric-owner ;;
+esac
+COPYFILE_DISABLE=1 tar --no-xattrs "$@" -czf "dist/$name.tar.gz" -C "$work" "$name"
 echo "dist/$name.tar.gz"
